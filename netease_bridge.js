@@ -1,8 +1,10 @@
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
+const { spawn } = require("child_process");
+const readline = require("readline");
 
-// Pure Node.js NetEase Module for Dylan-Heartbeat (Sealos Guangzhou Node)
+// Pure Node.js NetEase Module + NIM Chatroom Sidecar for Dylan-Heartbeat (Sealos Guangzhou Node)
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 const COOKIE_FILE = path.join(DATA_DIR, "netease_cookies.json");
@@ -218,6 +220,255 @@ async function saveAccountCookie(role, cookieStr, profile = null) {
   return st;
 }
 
+// ====================================================
+// 网易云信 (NIM) 一起听房间聊天室 Sidecar 控制器
+// ====================================================
+const CLIENT_COOKIE_KEYS = new Set(["os", "osver", "appver", "channel", "versioncode", "buildver", "resolution", "requestid"]);
+
+async function getRealtimeCredentials(aiCookie) {
+  const nowMs = Date.now();
+  const kept = String(aiCookie || "")
+    .split(";")
+    .map(p => p.trim())
+    .filter(p => p && !CLIENT_COOKIE_KEYS.has(p.split("=")[0].trim().toLowerCase()));
+  const cookie = [
+    ...kept,
+    "osver=15.5",
+    "os=osx",
+    "appver=3.1.10.5100",
+    "channel=netease",
+    "versioncode=140",
+    `buildver=${Math.floor(nowMs / 1000)}`,
+    "resolution=1920x1080",
+    `requestId=${nowMs}_${String(Math.floor(Math.random() * 1000)).padStart(4, "0")}`
+  ].join("; ");
+
+  const url = "https://interface3.music.163.com/api/middle/im/token/get?bizName=music_listenTogether";
+  const resp = await fetch(url, {
+    headers: {
+      "Cookie": cookie,
+      "Accept": "application/json",
+      "Accept-Language": "zh-CN,zh;q=0.9",
+      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+  });
+  const body = await resp.json();
+  const data = body.data || {};
+  if (!data.accId || !data.token) {
+    throw new Error(`IM credentials missing accId/token (code=${body.code})`);
+  }
+  return { acc_id: String(data.accId), token: String(data.token) };
+}
+
+function buildNimTextMessage(text, roomId, messageId, aiProfile) {
+  text = String(text || "").trim();
+  const ext = {
+    appName: "music",
+    clientExt: { bizType: "listenTogether", ltType: "FRIEND", roomId: String(roomId), clientMsgId: messageId }
+  };
+  const p = aiProfile || {};
+  if (p.uid && /^\d+$/.test(String(p.uid)) && p.nickname && p.avatar) {
+    const hexPart = messageId.replace(/-/g, "").slice(0, 12);
+    const msgIdNum = (parseInt(hexPart, 16) % 90000000000) + 10000000000;
+    ext.serverExt = {
+      userId: parseInt(p.uid, 10),
+      nickname: p.nickname,
+      avatarUrl: p.avatar,
+      msgId: msgIdNum
+    };
+  }
+  return {
+    msg_type_: 0,
+    msg_attach_: text,
+    msg_body_: "",
+    client_msg_id_: messageId,
+    sub_type_: 0,
+    msg_setting_: {
+      ext_: JSON.stringify(ext),
+      anti_spam_enable_: false,
+      history_save_: true,
+      anti_spam_using_yidun_: 1,
+      route_enabled_: true
+    }
+  };
+}
+
+function decodeRoomChat(raw) {
+  if (!raw || typeof raw !== "object" || Number(raw.msg_type_) !== 0) return null;
+  const pickText = (val) => {
+    if (typeof val !== "string" || !val) return null;
+    if (val.startsWith("{")) {
+      try {
+        const obj = JSON.parse(val);
+        for (const k of ["text", "content", "body", "msg"]) {
+          if (typeof obj[k] === "string" && obj[k]) return obj[k];
+        }
+      } catch {}
+    }
+    return val;
+  };
+  const text = pickText(raw.msg_body_) || pickText(raw.msg_attach_);
+  if (!text) return null;
+  let senderNick = raw.from_nick_ || null;
+  try {
+    const extObj = JSON.parse((raw.msg_setting_ || {}).ext_ || "{}");
+    if (extObj.serverExt && extObj.serverExt.nickname) senderNick = extObj.serverExt.nickname;
+  } catch {}
+  return {
+    text,
+    sender_id: raw.from_id_ ? String(raw.from_id_) : null,
+    sender_nick: senderNick,
+    message_id: raw.client_msg_id_ || null,
+    time_ms: Number(raw.timetag_) || Date.now()
+  };
+}
+
+const roomChatHistory = [];
+let nimProc = null;
+let nimConnectedRoom = null;
+let nimConnecting = false;
+let nimLastNote = "未连接";
+const nimWaiters = new Map();
+
+function hasNodeNimInstalled() {
+  return fs.existsSync(path.join(__dirname, "node_modules", "node-nim"));
+}
+
+function ensureNimProcess() {
+  if (nimProc && !nimProc.killed) return true;
+  if (!hasNodeNimInstalled()) {
+    nimLastNote = "未安装 node-nim (请运行 npm i node-nim@10.10.13)";
+    return false;
+  }
+  const sidecarPath = path.join(__dirname, "nim_sidecar.mjs");
+  if (!fs.existsSync(sidecarPath)) {
+    nimLastNote = "缺少 nim_sidecar.mjs";
+    return false;
+  }
+  nimProc = spawn(process.execPath, [sidecarPath], {
+    cwd: __dirname,
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  const rl = readline.createInterface({ input: nimProc.stdout });
+  rl.on("line", (line) => {
+    let ev;
+    try { ev = JSON.parse(line); } catch { return; }
+    if (ev.rid && nimWaiters.has(ev.rid)) {
+      const w = nimWaiters.get(ev.rid);
+      nimWaiters.delete(ev.rid);
+      clearTimeout(w.timer);
+      w.resolve(ev);
+    }
+    if (ev.ev === "exit" || ev.ev === "disconnected" || (ev.ev === "link" && ev.condition === 2)) {
+      nimConnectedRoom = null;
+      nimLastNote = `聊天室连接断开 (${ev.ev})`;
+    } else if (ev.ev === "fatal") {
+      nimConnectedRoom = null;
+      nimLastNote = ev.message || "fatal";
+    } else if (ev.ev === "message" && ev.msg) {
+      const chat = decodeRoomChat(ev.msg);
+      if (chat) {
+        roomChatHistory.push(chat);
+        if (roomChatHistory.length > 50) roomChatHistory.shift();
+      }
+    }
+  });
+  nimProc.on("exit", () => {
+    nimProc = null;
+    nimConnectedRoom = null;
+  });
+  return true;
+}
+
+function sendNimRequest(op, timeoutMs, fields = {}) {
+  return new Promise((resolve) => {
+    if (!ensureNimProcess()) {
+      return resolve({ ev: "error", message: nimLastNote });
+    }
+    const rid = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      nimWaiters.delete(rid);
+      resolve({ ev: "timeout", op });
+    }, timeoutMs);
+    nimWaiters.set(rid, { resolve, timer });
+    try {
+      nimProc.stdin.write(JSON.stringify({ ...fields, op, rid }) + "\n");
+    } catch (e) {
+      clearTimeout(timer);
+      nimWaiters.delete(rid);
+      resolve({ ev: "error", message: e.message });
+    }
+  });
+}
+
+async function ensureChatroomConnected(chatRoomId, aiCookie, aiProfile) {
+  if (!chatRoomId) return false;
+  if (nimConnectedRoom === String(chatRoomId)) return true;
+  if (nimConnecting) return false;
+  if (!hasNodeNimInstalled()) {
+    nimLastNote = "未安装 node-nim";
+    return false;
+  }
+  nimConnecting = true;
+  try {
+    const creds = await getRealtimeCredentials(aiCookie);
+    const ans = await sendNimRequest("connect", 35000, {
+      chatRoomId: String(chatRoomId),
+      accId: creds.acc_id,
+      token: creds.token,
+      profile: {
+        nick: (aiProfile || {}).nickname || "--北离--",
+        avatar: (aiProfile || {}).avatar || ""
+      }
+    });
+    if (ans && ans.ev === "connected") {
+      nimConnectedRoom = String(chatRoomId);
+      nimLastNote = "已连入一起听聊天室 ✅";
+      return true;
+    }
+    nimLastNote = `进聊天室失败: ${(ans && (ans.message || ans.ev)) || "unknown"}`;
+    return false;
+  } catch (e) {
+    nimLastNote = `获取云信凭证失败: ${e.message}`;
+    return false;
+  } finally {
+    nimConnecting = false;
+  }
+}
+
+async function sendRoomChatBubble(text) {
+  const st = loadSavedCookies();
+  const aiCookie = st.ai_cookie || st.user_cookie || "";
+  const aiProfile = st.ai_profile || st.user_profile || {};
+  const tSt = await togetherAutoCheckAndAccept();
+  if (!tSt.in_room || !tSt.room_id) {
+    return { ok: false, error: "当前不在一起听房间内" };
+  }
+  if (!tSt.chat_room_id) {
+    return { ok: false, error: "未获取到房间的 chatRoomId" };
+  }
+  const connected = await ensureChatroomConnected(tSt.chat_room_id, aiCookie, aiProfile);
+  if (!connected) {
+    return { ok: false, error: nimLastNote };
+  }
+  const lines = String(text || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const results = [];
+  for (const line of lines) {
+    const msgId = crypto.randomUUID();
+    const msg = buildNimTextMessage(line, tSt.room_id, msgId, aiProfile);
+    const ans = await sendNimRequest("send", 12000, { msg });
+    results.push(ans);
+    roomChatHistory.push({
+      text: line,
+      sender_id: aiProfile.uid || "ai",
+      sender_nick: aiProfile.nickname || "--北离--",
+      message_id: msgId,
+      time_ms: Date.now()
+    });
+  }
+  return { ok: results.every(r => r && r.ev === "sent" && r.code === 200), results };
+}
+
 function sliceLrcAround(lrcText, progressMs) {
   const lines = [];
   for (const raw of String(lrcText || "").split(/\r?\n/)) {
@@ -301,7 +552,6 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
   const aiUid = (st.ai_profile || {}).uid || "";
   if (!aiCookie) return { in_room: false, error: "尚未绑定网易云账号" };
 
-  // 0. 如果手动传了分享链接或 roomId，先尝试直接解析接受
   if (manualInput) {
     let textToParse = String(manualInput).trim();
     if (/^https?:\/\//i.test(textToParse)) {
@@ -323,15 +573,14 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     }
   }
 
-  // 1. 先查当前是否已经在房间里
   const { data: statusRes } = await weapiPost("/listen/together/status/get", {}, aiCookie);
   const sData = statusRes.data || {};
   const rInfo = sData.roomInfo || statusRes.roomInfo || {};
   let inRoom = Boolean(sData.inRoom || statusRes.inRoom);
   let roomId = String(rInfo.roomId || sData.roomId || "");
+  let chatRoomId = String(rInfo.chatRoomId || sData.chatRoomId || "");
   let acceptedNow = false;
 
-  // 2. 如果不在房间里，直接查与南心 (userUid) 的私信历史 + 所有最近联系人私信历史（修复 fromUser 是北离自己时被跳过的问题！）
   if (!inRoom || !roomId) {
     const candidateUids = [];
     if (userUid) candidateUids.push(String(userUid));
@@ -359,7 +608,9 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
             inviterId: invUid
           }, aiCookie);
           if (accRes.code === 200) {
-            roomId = inv.room_id;
+            const accInfo = ((accRes.data || {}).roomInfo) || {};
+            roomId = String(accInfo.roomId || inv.room_id);
+            chatRoomId = String(accInfo.chatRoomId || chatRoomId || "");
             inRoom = true;
             acceptedNow = true;
             handledRoomIds.add(roomId);
@@ -374,8 +625,21 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
   if (!inRoom || !roomId) {
     return {
       in_room: false,
-      message: "当前不在「一起听」房间内，且私信里未发现有效邀请（请确认在网易云点「一起听」→「邀请好友」发私信给 --北离--，或把邀请链接粘贴到下方框里）。"
+      message: "当前不在「一起听」房间内，且私信里未发现有效邀请。"
     };
+  }
+
+  // 如果刚进房间还没拿到 chatRoomId，再查一次 status/get
+  if (!chatRoomId) {
+    const { data: st2 } = await weapiPost("/listen/together/status/get", {}, aiCookie);
+    const sd2 = st2.data || {};
+    const ri2 = sd2.roomInfo || st2.roomInfo || {};
+    chatRoomId = String(ri2.chatRoomId || sd2.chatRoomId || "");
+  }
+
+  // 如果安装了 node-nim，自动在后台把云信聊天室也连上
+  if (chatRoomId && hasNodeNimInstalled() && nimConnectedRoom !== chatRoomId && !nimConnecting) {
+    ensureChatroomConnected(chatRoomId, aiCookie, st.ai_profile || st.user_profile).catch(() => {});
   }
 
   const syncRes = await eapiCall("/api/listen/together/sync/playlist/get", { roomId }, aiCookie);
@@ -415,6 +679,10 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     in_room: true,
     accepted_just_now: acceptedNow,
     room_id: roomId,
+    chat_room_id: chatRoomId,
+    chat_connected: nimConnectedRoom === String(chatRoomId) && Boolean(chatRoomId),
+    chat_note: nimLastNote,
+    recent_room_chats: roomChatHistory.slice(-15),
     play_status: playStatus,
     progress_sec: Math.round(progressMs / 100) / 10,
     song: songDetail,
@@ -422,7 +690,6 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
   };
 }
 
-// 后台每 6 秒自动轮询私信邀请并保持房间心跳，南心一发邀请北离自动秒进房！
 setInterval(async () => {
   try {
     const st = loadSavedCookies();
@@ -443,11 +710,24 @@ async function executeNeteaseAction(action, params = {}) {
       user_bound: Boolean(uCookie),
       user_profile: st.user_profile,
       ai_bound: Boolean(st.ai_cookie),
-      ai_profile: st.ai_profile
+      ai_profile: st.ai_profile,
+      nim_installed: hasNodeNimInstalled(),
+      chat_connected: Boolean(nimConnectedRoom),
+      chat_note: nimLastNote
     };
   }
   if (action === "together_status") {
     return await togetherAutoCheckAndAccept(params.invite_url || "");
+  }
+  if (action === "together_send_chat") {
+    return await sendRoomChatBubble(params.text || "");
+  }
+  if (action === "together_events") {
+    return {
+      chat_connected: Boolean(nimConnectedRoom),
+      chat_note: nimLastNote,
+      messages: roomChatHistory.slice(-30)
+    };
   }
   if (action === "debug_dms") {
     const targetUid = params.user_id || uUid;
@@ -568,7 +848,7 @@ const NETEASE_HTML = `<!DOCTYPE html>
 <div class="wrap">
   <div class="hero">
     <h2>🎧 北离 × 南心 · 网易云音乐绑定 (Sealos 广州直连版)</h2>
-    <div style="font-size:13px;opacity:0.9">已开启 6 秒自动接邀请守护 · 你在网易云发私信邀请或粘贴分享链接均可进房</div>
+    <div style="font-size:13px;opacity:0.9">已开启 6 秒自动接邀请守护 · 支持云信 (node-nim) 一起听聊天室收发消息</div>
   </div>
 
   <div class="card">
@@ -682,6 +962,7 @@ async function checkTogether(){
     const s = d.song || {};
     document.getElementById('room-box').innerHTML =
       '<div style="color:#69db7c;font-weight:600">🟢 北离已在「一起听」房间内 (房号: ' + d.room_id + ')</div>' +
+      '<div style="font-size:12px;color:#ffd43b;margin-top:4px">💬 聊天室状态：' + (d.chat_note || '') + '</div>' +
       '<div style="margin-top:6px">🎵 正在播放：<b>' + (s.name||'未知') + '</b> - ' + (s.artist||'') + ' (' + d.play_status + ' · ' + d.progress_sec + 's)</div>' +
       '<pre style="background:#18181c;padding:10px;border-radius:8px;margin-top:8px;white-space:pre-wrap;font-size:12px;color:#ffd43b">' + (d.current_lyrics||'暂无歌词') + '</pre>';
   }
