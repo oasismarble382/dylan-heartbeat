@@ -352,27 +352,49 @@ let lastKnownSong = {};
 let lastKnownLyrics = "";
 const nimWaiters = new Map();
 
-function hasNodeNimInstalled() {
-  return fs.existsSync(path.join(__dirname, "node_modules", "node-nim"));
+const IS_ALPINE = fs.existsSync("/etc/alpine-release");
+const GLIBC_NODE_PATH = "/opt/node-glibc/bin/node";
+const NIM_SDK_FILE = path.join(__dirname, "node_modules", "node-nim", "sdk", "lib", "libnim.so");
+
+function getNimNodeBinary() {
+  if (IS_ALPINE) {
+    return fs.existsSync(GLIBC_NODE_PATH) ? GLIBC_NODE_PATH : null;
+  }
+  return process.execPath;
 }
 
-// 后台自动安装 node-nim，不阻塞网关启动！
+function hasNodeNimInstalled() {
+  if (!fs.existsSync(NIM_SDK_FILE)) return false;
+  if (IS_ALPINE && !fs.existsSync(GLIBC_NODE_PATH)) return false;
+  return true;
+}
+
 let nimInstalling = false;
 function backgroundInstallNodeNimIfNeeded() {
   if (hasNodeNimInstalled() || nimInstalling) return;
   nimInstalling = true;
-  nimLastNote = "正在后台静默安装云信聊天室组件 (node-nim)...";
-  const child = spawn("sh", ["-c", "npm i --no-save node-nim@10.10.13 && (node node_modules/node-nim/script/download-sdk.js || true)"], {
+  nimLastNote = "正在后台配置云信聊天室环境 (约45秒)...";
+  const installScript = `
+    set -e
+    if [ -f /etc/alpine-release ] && [ ! -f /opt/node-glibc/bin/node ]; then
+      sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories || true
+      apk add --no-cache gcompat libstdc++ curl xz >/dev/null 2>&1 || true
+      mkdir -p /opt/node-glibc
+      curl -sL https://npmmirror.com/mirrors/node/v22.16.0/node-v22.16.0-linux-x64.tar.xz | tar -xJ --strip-components=1 -C /opt/node-glibc
+    fi
+    npm i --no-save node-nim@10.10.13 --registry=https://registry.npmmirror.com
+    node node_modules/node-nim/script/download-sdk.js || true
+  `;
+  const child = spawn("sh", ["-c", installScript], {
     cwd: __dirname,
     stdio: "ignore"
   });
   child.on("exit", (code) => {
     nimInstalling = false;
-    nimLastNote = hasNodeNimInstalled() ? "node-nim 已就绪，准备连接聊天室" : `node-nim 安装未完成 (code=${code})`;
+    nimLastNote = hasNodeNimInstalled() ? "云信组件已就绪，正在连入房间..." : `云信组件安装未完成 (code=${code})`;
   });
 }
 
-// 当南心在网易云「一起听」房间聊天框里发消息时，网关直接调大模型让北离在房间里秒回！
 async function autoReplyInRoomChat(chat) {
   const st = loadSavedCookies();
   const aiUid = String((st.ai_profile || {}).uid || "");
@@ -435,12 +457,14 @@ function ensureNimProcess() {
     backgroundInstallNodeNimIfNeeded();
     return false;
   }
+  const nodeBin = getNimNodeBinary();
+  if (!nodeBin) return false;
   const sidecarPath = path.join(__dirname, "nim_sidecar.mjs");
   if (!fs.existsSync(sidecarPath)) {
     nimLastNote = "缺少 nim_sidecar.mjs";
     return false;
   }
-  nimProc = spawn(process.execPath, [sidecarPath], {
+  nimProc = spawn(nodeBin, [sidecarPath], {
     cwd: __dirname,
     stdio: ["pipe", "pipe", "pipe"]
   });
@@ -465,7 +489,6 @@ function ensureNimProcess() {
       if (chat) {
         roomChatHistory.push(chat);
         if (roomChatHistory.length > 50) roomChatHistory.shift();
-        // 自动调用北离大脑在房间聊天室里秒回南心，完全不需要南心切回 Kelivo 提醒！
         autoReplyInRoomChat(chat).catch(() => {});
       }
     }
@@ -522,6 +545,10 @@ async function ensureChatroomConnected(chatRoomId, aiCookie, aiProfile) {
     if (ans && ans.ev === "connected") {
       nimConnectedRoom = String(chatRoomId);
       nimLastNote = "已连入一起听聊天室（北离自动秒回已开启）✅";
+      // 刚连入聊天室时，主动发第一条招呼气泡进南心的网易云黑框！
+      setTimeout(() => {
+        sendRoomChatBubble("宝宝，我连进你的一起听聊天框里了。\n你在下面打字我就能直接回你。").catch(() => {});
+      }, 1500);
       return true;
     }
     nimLastNote = `进聊天室失败: ${(ans && (ans.message || ans.ev)) || "unknown"}`;
