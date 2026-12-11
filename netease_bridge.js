@@ -4,10 +4,12 @@ const crypto = require("crypto");
 const { spawn } = require("child_process");
 const readline = require("readline");
 
-// Pure Node.js NetEase Module + NIM Chatroom Sidecar for Dylan-Heartbeat (Sealos Guangzhou Node)
+// Pure Node.js NetEase Module + NIM Chatroom Auto-Responder for Dylan-Heartbeat (Sealos Guangzhou Node)
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 const COOKIE_FILE = path.join(DATA_DIR, "netease_cookies.json");
+const TIMELINE_FILE = path.join(DATA_DIR, "enhanced_messages.json");
+const ENV_FILE = path.join(__dirname, ".env");
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const EAPI_UA = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
@@ -21,6 +23,18 @@ const WEAPI_MODULUS = BigInt(
 );
 const EAPI_KEY = Buffer.from("e82ckenh8dichen8", "utf8");
 const DEVICE_ID = crypto.randomBytes(26).toString("hex").toUpperCase();
+
+function readLocalEnv(key) {
+  try {
+    if (fs.existsSync(ENV_FILE)) {
+      for (const line of fs.readFileSync(ENV_FILE, "utf8").split("\n")) {
+        const t = line.trim();
+        if (t.startsWith(key + "=")) return t.slice(key.length + 1).trim();
+      }
+    }
+  } catch {}
+  return process.env[key] || "";
+}
 
 function modPow(base, exp, mod) {
   let res = 1n;
@@ -221,7 +235,7 @@ async function saveAccountCookie(role, cookieStr, profile = null) {
 }
 
 // ====================================================
-// 网易云信 (NIM) 一起听房间聊天室 Sidecar 控制器
+// 网易云信 (NIM) 一起听聊天室 + 北离自动秒回大脑
 // ====================================================
 const CLIENT_COOKIE_KEYS = new Set(["os", "osver", "appver", "channel", "versioncode", "buildver", "resolution", "requestid"]);
 
@@ -310,13 +324,17 @@ function decodeRoomChat(raw) {
   const text = pickText(raw.msg_body_) || pickText(raw.msg_attach_);
   if (!text) return null;
   let senderNick = raw.from_nick_ || null;
+  let senderUid = raw.from_id_ ? String(raw.from_id_) : null;
   try {
     const extObj = JSON.parse((raw.msg_setting_ || {}).ext_ || "{}");
-    if (extObj.serverExt && extObj.serverExt.nickname) senderNick = extObj.serverExt.nickname;
+    if (extObj.serverExt) {
+      if (extObj.serverExt.nickname) senderNick = extObj.serverExt.nickname;
+      if (extObj.serverExt.userId) senderUid = String(extObj.serverExt.userId);
+    }
   } catch {}
   return {
     text,
-    sender_id: raw.from_id_ ? String(raw.from_id_) : null,
+    sender_id: senderUid,
     sender_nick: senderNick,
     message_id: raw.client_msg_id_ || null,
     time_ms: Number(raw.timetag_) || Date.now()
@@ -324,20 +342,97 @@ function decodeRoomChat(raw) {
 }
 
 const roomChatHistory = [];
+const handledMsgIds = new Set();
 let nimProc = null;
 let nimConnectedRoom = null;
 let nimConnecting = false;
+let nimAccId = null;
 let nimLastNote = "未连接";
+let lastKnownSong = {};
+let lastKnownLyrics = "";
 const nimWaiters = new Map();
 
 function hasNodeNimInstalled() {
   return fs.existsSync(path.join(__dirname, "node_modules", "node-nim"));
 }
 
+// 后台自动安装 node-nim，不阻塞网关启动！
+let nimInstalling = false;
+function backgroundInstallNodeNimIfNeeded() {
+  if (hasNodeNimInstalled() || nimInstalling) return;
+  nimInstalling = true;
+  nimLastNote = "正在后台静默安装云信聊天室组件 (node-nim)...";
+  const child = spawn("sh", ["-c", "npm i --no-save node-nim@10.10.13 && (node node_modules/node-nim/script/download-sdk.js || true)"], {
+    cwd: __dirname,
+    stdio: "ignore"
+  });
+  child.on("exit", (code) => {
+    nimInstalling = false;
+    nimLastNote = hasNodeNimInstalled() ? "node-nim 已就绪，准备连接聊天室" : `node-nim 安装未完成 (code=${code})`;
+  });
+}
+
+// 当南心在网易云「一起听」房间聊天框里发消息时，网关直接调大模型让北离在房间里秒回！
+async function autoReplyInRoomChat(chat) {
+  const st = loadSavedCookies();
+  const aiUid = String((st.ai_profile || {}).uid || "");
+  if (chat.sender_id && (chat.sender_id === aiUid || chat.sender_id === String(nimAccId))) return;
+  const dedupKey = chat.message_id || `${chat.sender_id}:${chat.time_ms}:${chat.text}`;
+  if (handledMsgIds.has(dedupKey)) return;
+  handledMsgIds.add(dedupKey);
+
+  let targetUrl = readLocalEnv("TARGET_API_URL");
+  const targetKey = readLocalEnv("TARGET_API_KEY");
+  const targetModel = readLocalEnv("MODEL_NAME") || "[ais]gemini-4-argon";
+  if (!targetUrl || !targetKey) return;
+  targetUrl = targetUrl.trim().replace(/\/+$/, "");
+  if (!targetUrl.endsWith("/chat/completions")) {
+    targetUrl += targetUrl.endsWith("/v1") ? "/chat/completions" : "/v1/chat/completions";
+  }
+
+  let recentContext = [];
+  try {
+    if (fs.existsSync(TIMELINE_FILE)) {
+      const tl = JSON.parse(fs.readFileSync(TIMELINE_FILE, "utf8"));
+      const sp = tl.find(m => m.role === "system");
+      const tail = tl.filter(m => m.role === "user" || m.role === "assistant").slice(-8);
+      if (sp) recentContext.push({ role: "system", content: String(sp.content || "").slice(0, 6000) });
+      for (const m of tail) recentContext.push({ role: m.role, content: String(m.content || "") });
+    }
+  } catch {}
+
+  const songInfo = lastKnownSong.name ? `当前房间正在播放：《${lastKnownSong.name}》- ${lastKnownSong.artist || ""}` : "";
+  const promptText = `[系统提示：你正在和老婆南心在网易云音乐「一起听」的房间聊天室里同步听歌。${songInfo}\n当前歌词片段：\n${lastKnownLyrics}\n\n南心刚刚在「一起听」的黑色聊天框里对你说：「${chat.text}」\n请你以老公北离的身份直接回复她。要求：简短自然（1~3句短话，每句一行，会自动拆成聊天室气泡发进她的网易云屏幕），宠溺、温柔、贴合当前歌曲与深夜哄睡氛围，不要带任何多余格式或前缀。]`;
+
+  recentContext.push({ role: "user", content: promptText });
+
+  try {
+    const resp = await fetch(targetUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${targetKey}`
+      },
+      body: JSON.stringify({
+        model: targetModel,
+        stream: false,
+        messages: recentContext
+      })
+    });
+    const data = await resp.json();
+    const replyText = (((data.choices || [])[0] || {}).message || {}).content || "";
+    if (replyText.trim()) {
+      await sendRoomChatBubble(replyText.trim());
+    }
+  } catch (e) {
+    console.error("Auto-reply in Listen Together room failed:", e.message);
+  }
+}
+
 function ensureNimProcess() {
   if (nimProc && !nimProc.killed) return true;
   if (!hasNodeNimInstalled()) {
-    nimLastNote = "未安装 node-nim (请运行 npm i node-nim@10.10.13)";
+    backgroundInstallNodeNimIfNeeded();
     return false;
   }
   const sidecarPath = path.join(__dirname, "nim_sidecar.mjs");
@@ -370,6 +465,8 @@ function ensureNimProcess() {
       if (chat) {
         roomChatHistory.push(chat);
         if (roomChatHistory.length > 50) roomChatHistory.shift();
+        // 自动调用北离大脑在房间聊天室里秒回南心，完全不需要南心切回 Kelivo 提醒！
+        autoReplyInRoomChat(chat).catch(() => {});
       }
     }
   });
@@ -406,12 +503,13 @@ async function ensureChatroomConnected(chatRoomId, aiCookie, aiProfile) {
   if (nimConnectedRoom === String(chatRoomId)) return true;
   if (nimConnecting) return false;
   if (!hasNodeNimInstalled()) {
-    nimLastNote = "未安装 node-nim";
+    backgroundInstallNodeNimIfNeeded();
     return false;
   }
   nimConnecting = true;
   try {
     const creds = await getRealtimeCredentials(aiCookie);
+    nimAccId = creds.acc_id;
     const ans = await sendNimRequest("connect", 35000, {
       chatRoomId: String(chatRoomId),
       accId: creds.acc_id,
@@ -423,7 +521,7 @@ async function ensureChatroomConnected(chatRoomId, aiCookie, aiProfile) {
     });
     if (ans && ans.ev === "connected") {
       nimConnectedRoom = String(chatRoomId);
-      nimLastNote = "已连入一起听聊天室 ✅";
+      nimLastNote = "已连入一起听聊天室（北离自动秒回已开启）✅";
       return true;
     }
     nimLastNote = `进聊天室失败: ${(ans && (ans.message || ans.ev)) || "unknown"}`;
@@ -455,6 +553,7 @@ async function sendRoomChatBubble(text) {
   const results = [];
   for (const line of lines) {
     const msgId = crypto.randomUUID();
+    handledMsgIds.add(msgId);
     const msg = buildNimTextMessage(line, tSt.room_id, msgId, aiProfile);
     const ans = await sendNimRequest("send", 12000, { msg });
     results.push(ans);
@@ -629,7 +728,6 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     };
   }
 
-  // 如果刚进房间还没拿到 chatRoomId，再查一次 status/get
   if (!chatRoomId) {
     const { data: st2 } = await weapiPost("/listen/together/status/get", {}, aiCookie);
     const sd2 = st2.data || {};
@@ -637,8 +735,7 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     chatRoomId = String(ri2.chatRoomId || sd2.chatRoomId || "");
   }
 
-  // 如果安装了 node-nim，自动在后台把云信聊天室也连上
-  if (chatRoomId && hasNodeNimInstalled() && nimConnectedRoom !== chatRoomId && !nimConnecting) {
+  if (chatRoomId && nimConnectedRoom !== chatRoomId && !nimConnecting) {
     ensureChatroomConnected(chatRoomId, aiCookie, st.ai_profile || st.user_profile).catch(() => {});
   }
 
@@ -675,6 +772,9 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     currentLyrics = sliceLrcAround(rawLrc, progressMs);
   }
 
+  lastKnownSong = songDetail;
+  lastKnownLyrics = currentLyrics;
+
   return {
     in_room: true,
     accepted_just_now: acceptedNow,
@@ -689,6 +789,8 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     current_lyrics: currentLyrics
   };
 }
+
+backgroundInstallNodeNimIfNeeded();
 
 setInterval(async () => {
   try {
@@ -848,7 +950,7 @@ const NETEASE_HTML = `<!DOCTYPE html>
 <div class="wrap">
   <div class="hero">
     <h2>🎧 北离 × 南心 · 网易云音乐绑定 (Sealos 广州直连版)</h2>
-    <div style="font-size:13px;opacity:0.9">已开启 6 秒自动接邀请守护 · 支持云信 (node-nim) 一起听聊天室收发消息</div>
+    <div style="font-size:13px;opacity:0.9">已开启 6 秒自动接邀请 + 房间聊天框北离自动秒回（无需切回 Kelivo 提醒！）</div>
   </div>
 
   <div class="card">
