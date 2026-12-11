@@ -32,6 +32,11 @@ const app = Fastify({
 });
 
 app.register(require("@fastify/formbody"));
+try {
+  require("./netease_bridge").registerNeteaseRoutes(app);
+} catch (e) {
+  console.warn("NetEase bridge not loaded:", e.message);
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const TIME_ZONE = resolveTimeZone();
@@ -111,7 +116,7 @@ function normalizeContentToText(content) {
         if (isFileContentPart(part)) return "[文件]";
         return "";
       })
-      .filter(Boolean);
+            .filter(Boolean);
     return parts.join("\n");
   }
 
