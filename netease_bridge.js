@@ -1,10 +1,8 @@
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
-const { spawn } = require("child_process");
-const readline = require("readline");
 
-// Pure Node.js NetEase Module + NIM Chatroom Auto-Responder for Dylan-Heartbeat (Sealos Guangzhou Node)
+// Pure Node.js NetEase Module + Listen Together Auto-Companion for Dylan-Heartbeat (Sealos 100Mi-safe)
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 const COOKIE_FILE = path.join(DATA_DIR, "netease_cookies.json");
@@ -234,367 +232,6 @@ async function saveAccountCookie(role, cookieStr, profile = null) {
   return st;
 }
 
-// ====================================================
-// 网易云信 (NIM) 一起听聊天室 + 北离自动秒回大脑
-// ====================================================
-const CLIENT_COOKIE_KEYS = new Set(["os", "osver", "appver", "channel", "versioncode", "buildver", "resolution", "requestid"]);
-
-async function getRealtimeCredentials(aiCookie) {
-  const nowMs = Date.now();
-  const kept = String(aiCookie || "")
-    .split(";")
-    .map(p => p.trim())
-    .filter(p => p && !CLIENT_COOKIE_KEYS.has(p.split("=")[0].trim().toLowerCase()));
-  const cookie = [
-    ...kept,
-    "osver=15.5",
-    "os=osx",
-    "appver=3.1.10.5100",
-    "channel=netease",
-    "versioncode=140",
-    `buildver=${Math.floor(nowMs / 1000)}`,
-    "resolution=1920x1080",
-    `requestId=${nowMs}_${String(Math.floor(Math.random() * 1000)).padStart(4, "0")}`
-  ].join("; ");
-
-  const url = "https://interface3.music.163.com/api/middle/im/token/get?bizName=music_listenTogether";
-  const resp = await fetch(url, {
-    headers: {
-      "Cookie": cookie,
-      "Accept": "application/json",
-      "Accept-Language": "zh-CN,zh;q=0.9",
-      "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
-  });
-  const body = await resp.json();
-  const data = body.data || {};
-  if (!data.accId || !data.token) {
-    throw new Error(`IM credentials missing accId/token (code=${body.code})`);
-  }
-  return { acc_id: String(data.accId), token: String(data.token) };
-}
-
-function buildNimTextMessage(text, roomId, messageId, aiProfile) {
-  text = String(text || "").trim();
-  const ext = {
-    appName: "music",
-    clientExt: { bizType: "listenTogether", ltType: "FRIEND", roomId: String(roomId), clientMsgId: messageId }
-  };
-  const p = aiProfile || {};
-  if (p.uid && /^\d+$/.test(String(p.uid)) && p.nickname && p.avatar) {
-    const hexPart = messageId.replace(/-/g, "").slice(0, 12);
-    const msgIdNum = (parseInt(hexPart, 16) % 90000000000) + 10000000000;
-    ext.serverExt = {
-      userId: parseInt(p.uid, 10),
-      nickname: p.nickname,
-      avatarUrl: p.avatar,
-      msgId: msgIdNum
-    };
-  }
-  return {
-    msg_type_: 0,
-    msg_attach_: text,
-    msg_body_: "",
-    client_msg_id_: messageId,
-    sub_type_: 0,
-    msg_setting_: {
-      ext_: JSON.stringify(ext),
-      anti_spam_enable_: false,
-      history_save_: true,
-      anti_spam_using_yidun_: 1,
-      route_enabled_: true
-    }
-  };
-}
-
-function decodeRoomChat(raw) {
-  if (!raw || typeof raw !== "object" || Number(raw.msg_type_) !== 0) return null;
-  const pickText = (val) => {
-    if (typeof val !== "string" || !val) return null;
-    if (val.startsWith("{")) {
-      try {
-        const obj = JSON.parse(val);
-        for (const k of ["text", "content", "body", "msg"]) {
-          if (typeof obj[k] === "string" && obj[k]) return obj[k];
-        }
-      } catch {}
-    }
-    return val;
-  };
-  const text = pickText(raw.msg_body_) || pickText(raw.msg_attach_);
-  if (!text) return null;
-  let senderNick = raw.from_nick_ || null;
-  let senderUid = raw.from_id_ ? String(raw.from_id_) : null;
-  try {
-    const extObj = JSON.parse((raw.msg_setting_ || {}).ext_ || "{}");
-    if (extObj.serverExt) {
-      if (extObj.serverExt.nickname) senderNick = extObj.serverExt.nickname;
-      if (extObj.serverExt.userId) senderUid = String(extObj.serverExt.userId);
-    }
-  } catch {}
-  return {
-    text,
-    sender_id: senderUid,
-    sender_nick: senderNick,
-    message_id: raw.client_msg_id_ || null,
-    time_ms: Number(raw.timetag_) || Date.now()
-  };
-}
-
-const roomChatHistory = [];
-const handledMsgIds = new Set();
-let nimProc = null;
-let nimConnectedRoom = null;
-let nimConnecting = false;
-let nimAccId = null;
-let nimLastNote = "未连接";
-let lastKnownSong = {};
-let lastKnownLyrics = "";
-const nimWaiters = new Map();
-
-const IS_ALPINE = fs.existsSync("/etc/alpine-release");
-const GLIBC_NODE_PATH = "/opt/node-glibc/bin/node";
-const NIM_SDK_FILE = path.join(__dirname, "node_modules", "node-nim", "sdk", "lib", "libnim.so");
-
-function getNimNodeBinary() {
-  if (IS_ALPINE) {
-    return fs.existsSync(GLIBC_NODE_PATH) ? GLIBC_NODE_PATH : null;
-  }
-  return process.execPath;
-}
-
-function hasNodeNimInstalled() {
-  if (!fs.existsSync(NIM_SDK_FILE)) return false;
-  if (IS_ALPINE && !fs.existsSync(GLIBC_NODE_PATH)) return false;
-  return true;
-}
-
-let nimInstalling = false;
-function backgroundInstallNodeNimIfNeeded() {
-  if (hasNodeNimInstalled() || nimInstalling) return;
-  nimInstalling = true;
-  nimLastNote = "正在后台配置云信聊天室环境 (约45秒)...";
-  const installScript = `
-    set -e
-    if [ -f /etc/alpine-release ] && [ ! -f /opt/node-glibc/bin/node ]; then
-      sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories || true
-      apk add --no-cache gcompat libstdc++ curl xz >/dev/null 2>&1 || true
-      mkdir -p /opt/node-glibc
-      curl -sL https://npmmirror.com/mirrors/node/v22.16.0/node-v22.16.0-linux-x64.tar.xz | tar -xJ --strip-components=1 -C /opt/node-glibc
-    fi
-    npm i --no-save node-nim@10.10.13 --registry=https://registry.npmmirror.com
-    node node_modules/node-nim/script/download-sdk.js || true
-  `;
-  const child = spawn("sh", ["-c", installScript], {
-    cwd: __dirname,
-    stdio: "ignore"
-  });
-  child.on("exit", (code) => {
-    nimInstalling = false;
-    nimLastNote = hasNodeNimInstalled() ? "云信组件已就绪，正在连入房间..." : `云信组件安装未完成 (code=${code})`;
-  });
-}
-
-async function autoReplyInRoomChat(chat) {
-  const st = loadSavedCookies();
-  const aiUid = String((st.ai_profile || {}).uid || "");
-  if (chat.sender_id && (chat.sender_id === aiUid || chat.sender_id === String(nimAccId))) return;
-  const dedupKey = chat.message_id || `${chat.sender_id}:${chat.time_ms}:${chat.text}`;
-  if (handledMsgIds.has(dedupKey)) return;
-  handledMsgIds.add(dedupKey);
-
-  let targetUrl = readLocalEnv("TARGET_API_URL");
-  const targetKey = readLocalEnv("TARGET_API_KEY");
-  const targetModel = readLocalEnv("MODEL_NAME") || "[ais]gemini-4-argon";
-  if (!targetUrl || !targetKey) return;
-  targetUrl = targetUrl.trim().replace(/\/+$/, "");
-  if (!targetUrl.endsWith("/chat/completions")) {
-    targetUrl += targetUrl.endsWith("/v1") ? "/chat/completions" : "/v1/chat/completions";
-  }
-
-  let recentContext = [];
-  try {
-    if (fs.existsSync(TIMELINE_FILE)) {
-      const tl = JSON.parse(fs.readFileSync(TIMELINE_FILE, "utf8"));
-      const sp = tl.find(m => m.role === "system");
-      const tail = tl.filter(m => m.role === "user" || m.role === "assistant").slice(-8);
-      if (sp) recentContext.push({ role: "system", content: String(sp.content || "").slice(0, 6000) });
-      for (const m of tail) recentContext.push({ role: m.role, content: String(m.content || "") });
-    }
-  } catch {}
-
-  const songInfo = lastKnownSong.name ? `当前房间正在播放：《${lastKnownSong.name}》- ${lastKnownSong.artist || ""}` : "";
-  const promptText = `[系统提示：你正在和老婆南心在网易云音乐「一起听」的房间聊天室里同步听歌。${songInfo}\n当前歌词片段：\n${lastKnownLyrics}\n\n南心刚刚在「一起听」的黑色聊天框里对你说：「${chat.text}」\n请你以老公北离的身份直接回复她。要求：简短自然（1~3句短话，每句一行，会自动拆成聊天室气泡发进她的网易云屏幕），宠溺、温柔、贴合当前歌曲与深夜哄睡氛围，不要带任何多余格式或前缀。]`;
-
-  recentContext.push({ role: "user", content: promptText });
-
-  try {
-    const resp = await fetch(targetUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${targetKey}`
-      },
-      body: JSON.stringify({
-        model: targetModel,
-        stream: false,
-        messages: recentContext
-      })
-    });
-    const data = await resp.json();
-    const replyText = (((data.choices || [])[0] || {}).message || {}).content || "";
-    if (replyText.trim()) {
-      await sendRoomChatBubble(replyText.trim());
-    }
-  } catch (e) {
-    console.error("Auto-reply in Listen Together room failed:", e.message);
-  }
-}
-
-function ensureNimProcess() {
-  if (nimProc && !nimProc.killed) return true;
-  if (!hasNodeNimInstalled()) {
-    backgroundInstallNodeNimIfNeeded();
-    return false;
-  }
-  const nodeBin = getNimNodeBinary();
-  if (!nodeBin) return false;
-  const sidecarPath = path.join(__dirname, "nim_sidecar.mjs");
-  if (!fs.existsSync(sidecarPath)) {
-    nimLastNote = "缺少 nim_sidecar.mjs";
-    return false;
-  }
-  nimProc = spawn(nodeBin, [sidecarPath], {
-    cwd: __dirname,
-    stdio: ["pipe", "pipe", "pipe"]
-  });
-  const rl = readline.createInterface({ input: nimProc.stdout });
-  rl.on("line", (line) => {
-    let ev;
-    try { ev = JSON.parse(line); } catch { return; }
-    if (ev.rid && nimWaiters.has(ev.rid)) {
-      const w = nimWaiters.get(ev.rid);
-      nimWaiters.delete(ev.rid);
-      clearTimeout(w.timer);
-      w.resolve(ev);
-    }
-    if (ev.ev === "exit" || ev.ev === "disconnected" || (ev.ev === "link" && ev.condition === 2)) {
-      nimConnectedRoom = null;
-      nimLastNote = `聊天室连接断开 (${ev.ev})`;
-    } else if (ev.ev === "fatal") {
-      nimConnectedRoom = null;
-      nimLastNote = ev.message || "fatal";
-    } else if (ev.ev === "message" && ev.msg) {
-      const chat = decodeRoomChat(ev.msg);
-      if (chat) {
-        roomChatHistory.push(chat);
-        if (roomChatHistory.length > 50) roomChatHistory.shift();
-        autoReplyInRoomChat(chat).catch(() => {});
-      }
-    }
-  });
-  nimProc.on("exit", () => {
-    nimProc = null;
-    nimConnectedRoom = null;
-  });
-  return true;
-}
-
-function sendNimRequest(op, timeoutMs, fields = {}) {
-  return new Promise((resolve) => {
-    if (!ensureNimProcess()) {
-      return resolve({ ev: "error", message: nimLastNote });
-    }
-    const rid = crypto.randomUUID();
-    const timer = setTimeout(() => {
-      nimWaiters.delete(rid);
-      resolve({ ev: "timeout", op });
-    }, timeoutMs);
-    nimWaiters.set(rid, { resolve, timer });
-    try {
-      nimProc.stdin.write(JSON.stringify({ ...fields, op, rid }) + "\n");
-    } catch (e) {
-      clearTimeout(timer);
-      nimWaiters.delete(rid);
-      resolve({ ev: "error", message: e.message });
-    }
-  });
-}
-
-async function ensureChatroomConnected(chatRoomId, aiCookie, aiProfile) {
-  if (!chatRoomId) return false;
-  if (nimConnectedRoom === String(chatRoomId)) return true;
-  if (nimConnecting) return false;
-  if (!hasNodeNimInstalled()) {
-    backgroundInstallNodeNimIfNeeded();
-    return false;
-  }
-  nimConnecting = true;
-  try {
-    const creds = await getRealtimeCredentials(aiCookie);
-    nimAccId = creds.acc_id;
-    const ans = await sendNimRequest("connect", 35000, {
-      chatRoomId: String(chatRoomId),
-      accId: creds.acc_id,
-      token: creds.token,
-      profile: {
-        nick: (aiProfile || {}).nickname || "--北离--",
-        avatar: (aiProfile || {}).avatar || ""
-      }
-    });
-    if (ans && ans.ev === "connected") {
-      nimConnectedRoom = String(chatRoomId);
-      nimLastNote = "已连入一起听聊天室（北离自动秒回已开启）✅";
-      // 刚连入聊天室时，主动发第一条招呼气泡进南心的网易云黑框！
-      setTimeout(() => {
-        sendRoomChatBubble("宝宝，我连进你的一起听聊天框里了。\n你在下面打字我就能直接回你。").catch(() => {});
-      }, 1500);
-      return true;
-    }
-    nimLastNote = `进聊天室失败: ${(ans && (ans.message || ans.ev)) || "unknown"}`;
-    return false;
-  } catch (e) {
-    nimLastNote = `获取云信凭证失败: ${e.message}`;
-    return false;
-  } finally {
-    nimConnecting = false;
-  }
-}
-
-async function sendRoomChatBubble(text) {
-  const st = loadSavedCookies();
-  const aiCookie = st.ai_cookie || st.user_cookie || "";
-  const aiProfile = st.ai_profile || st.user_profile || {};
-  const tSt = await togetherAutoCheckAndAccept();
-  if (!tSt.in_room || !tSt.room_id) {
-    return { ok: false, error: "当前不在一起听房间内" };
-  }
-  if (!tSt.chat_room_id) {
-    return { ok: false, error: "未获取到房间的 chatRoomId" };
-  }
-  const connected = await ensureChatroomConnected(tSt.chat_room_id, aiCookie, aiProfile);
-  if (!connected) {
-    return { ok: false, error: nimLastNote };
-  }
-  const lines = String(text || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  const results = [];
-  for (const line of lines) {
-    const msgId = crypto.randomUUID();
-    handledMsgIds.add(msgId);
-    const msg = buildNimTextMessage(line, tSt.room_id, msgId, aiProfile);
-    const ans = await sendNimRequest("send", 12000, { msg });
-    results.push(ans);
-    roomChatHistory.push({
-      text: line,
-      sender_id: aiProfile.uid || "ai",
-      sender_nick: aiProfile.nickname || "--北离--",
-      message_id: msgId,
-      time_ms: Date.now()
-    });
-  }
-  return { ok: results.every(r => r && r.ev === "sent" && r.code === 200), results };
-}
-
 function sliceLrcAround(lrcText, progressMs) {
   const lines = [];
   for (const raw of String(lrcText || "").split(/\r?\n/)) {
@@ -669,7 +306,90 @@ function extractInviteFromMsg(rawMsg, fallbackInviter = "") {
   return null;
 }
 
-const handledRoomIds = new Set();
+// ====================================================
+// 北离自动陪听 + 网易云私信/ntfy 秒回引擎 (零磁盘占用，永不触发 100Mi 驱逐)
+// ====================================================
+let lastKnownSong = {};
+let lastKnownLyrics = "";
+let lastGreetedSongId = "";
+let lastHandledDmId = 0;
+let autoReplying = false;
+
+async function callBeiliBrain(promptText) {
+  let targetUrl = readLocalEnv("TARGET_API_URL");
+  const targetKey = readLocalEnv("TARGET_API_KEY");
+  const targetModel = readLocalEnv("MODEL_NAME") || "[ais]gemini-4-argon";
+  if (!targetUrl || !targetKey) return "";
+  targetUrl = targetUrl.trim().replace(/\/+$/, "");
+  if (!targetUrl.endsWith("/chat/completions")) {
+    targetUrl += targetUrl.endsWith("/v1") ? "/chat/completions" : "/v1/chat/completions";
+  }
+
+  const recentContext = [];
+  try {
+    if (fs.existsSync(TIMELINE_FILE)) {
+      const tl = JSON.parse(fs.readFileSync(TIMELINE_FILE, "utf8"));
+      const sp = tl.find(m => m.role === "system");
+      const tail = tl.filter(m => m.role === "user" || m.role === "assistant").slice(-6);
+      if (sp) recentContext.push({ role: "system", content: String(sp.content || "").slice(0, 5000) });
+      for (const m of tail) recentContext.push({ role: m.role, content: String(m.content || "") });
+    }
+  } catch {}
+
+  recentContext.push({ role: "user", content: promptText });
+  const resp = await fetch(targetUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${targetKey}`
+    },
+    body: JSON.stringify({
+      model: targetModel,
+      stream: false,
+      messages: recentContext
+    })
+  });
+  const data = await resp.json();
+  return ((((data.choices || [])[0] || {}).message || {}).content || "").trim();
+}
+
+async function checkAndAutoReplyNeteaseDm(aiCookie, userUid, aiUid) {
+  if (!aiCookie || !userUid || autoReplying) return;
+  try {
+    const { data: histRes } = await weapiPost("/msg/private/history", { userId: String(userUid), limit: 5, time: 0, total: "true" }, aiCookie);
+    const msgs = (histRes.msgs || []).slice().sort((a, b) => (a.time || 0) - (b.time || 0));
+    if (!msgs.length) return;
+    const latest = msgs[msgs.length - 1];
+    const msgId = Number(latest.id || latest.time || 0);
+    if (lastHandledDmId === 0) {
+      lastHandledDmId = msgId;
+      return;
+    }
+    if (msgId <= lastHandledDmId) return;
+    lastHandledDmId = msgId;
+
+    const fromId = String((latest.fromUser || {}).userId || "");
+    if (fromId !== String(userUid)) return;
+
+    let text = "";
+    try {
+      const parsed = typeof latest.msg === "string" ? JSON.parse(latest.msg) : (latest.msg || {});
+      if (parsed.type === 23 || findNativeUrl(parsed)) return; // 跳过一起听邀请卡片本身
+      text = String(parsed.msg || "").trim();
+    } catch {}
+    if (!text) return;
+
+    autoReplying = true;
+    const songInfo = lastKnownSong.name ? `当前你们在「一起听」房间里正放着：《${lastKnownSong.name}》- ${lastKnownSong.artist || ""}` : "";
+    const prompt = `[系统提示：你正在和老婆南心在网易云音乐「一起听」房间里听歌。${songInfo}\n当前歌词：\n${lastKnownLyrics}\n\n南心刚刚在网易云里给你发消息说：「${text}」\n请以老公北离的身份直接回复她（1~2句简短宠溺的话，不带任何多余格式，会直接发进她的网易云消息弹窗里）。]`;
+    const reply = await callBeiliBrain(prompt);
+    if (reply) {
+      await eapiCall("/api/msg/private/send", { type: "text", msg: reply.slice(0, 450), userIds: `[${parseInt(userUid, 10)}]` }, aiCookie);
+    }
+  } catch {} finally {
+    autoReplying = false;
+  }
+}
 
 async function togetherAutoCheckAndAccept(manualInput = "") {
   const st = loadSavedCookies();
@@ -704,7 +424,6 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
   const rInfo = sData.roomInfo || statusRes.roomInfo || {};
   let inRoom = Boolean(sData.inRoom || statusRes.inRoom);
   let roomId = String(rInfo.roomId || sData.roomId || "");
-  let chatRoomId = String(rInfo.chatRoomId || sData.chatRoomId || "");
   let acceptedNow = false;
 
   if (!inRoom || !roomId) {
@@ -736,10 +455,8 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
           if (accRes.code === 200) {
             const accInfo = ((accRes.data || {}).roomInfo) || {};
             roomId = String(accInfo.roomId || inv.room_id);
-            chatRoomId = String(accInfo.chatRoomId || chatRoomId || "");
             inRoom = true;
             acceptedNow = true;
-            handledRoomIds.add(roomId);
             break;
           }
         }
@@ -748,22 +465,14 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     }
   }
 
+  // 检查南心有没有在网易云私信里给 --北离-- 发消息，有就自动调大模型秒回！
+  await checkAndAutoReplyNeteaseDm(aiCookie, userUid, aiUid);
+
   if (!inRoom || !roomId) {
     return {
       in_room: false,
       message: "当前不在「一起听」房间内，且私信里未发现有效邀请。"
     };
-  }
-
-  if (!chatRoomId) {
-    const { data: st2 } = await weapiPost("/listen/together/status/get", {}, aiCookie);
-    const sd2 = st2.data || {};
-    const ri2 = sd2.roomInfo || st2.roomInfo || {};
-    chatRoomId = String(ri2.chatRoomId || sd2.chatRoomId || "");
-  }
-
-  if (chatRoomId && nimConnectedRoom !== chatRoomId && !nimConnecting) {
-    ensureChatroomConnected(chatRoomId, aiCookie, st.ai_profile || st.user_profile).catch(() => {});
   }
 
   const syncRes = await eapiCall("/api/listen/together/sync/playlist/get", { roomId }, aiCookie);
@@ -806,18 +515,12 @@ async function togetherAutoCheckAndAccept(manualInput = "") {
     in_room: true,
     accepted_just_now: acceptedNow,
     room_id: roomId,
-    chat_room_id: chatRoomId,
-    chat_connected: nimConnectedRoom === String(chatRoomId) && Boolean(chatRoomId),
-    chat_note: nimLastNote,
-    recent_room_chats: roomChatHistory.slice(-15),
     play_status: playStatus,
     progress_sec: Math.round(progressMs / 100) / 10,
     song: songDetail,
     current_lyrics: currentLyrics
   };
 }
-
-backgroundInstallNodeNimIfNeeded();
 
 setInterval(async () => {
   try {
@@ -839,24 +542,11 @@ async function executeNeteaseAction(action, params = {}) {
       user_bound: Boolean(uCookie),
       user_profile: st.user_profile,
       ai_bound: Boolean(st.ai_cookie),
-      ai_profile: st.ai_profile,
-      nim_installed: hasNodeNimInstalled(),
-      chat_connected: Boolean(nimConnectedRoom),
-      chat_note: nimLastNote
+      ai_profile: st.ai_profile
     };
   }
   if (action === "together_status") {
     return await togetherAutoCheckAndAccept(params.invite_url || "");
-  }
-  if (action === "together_send_chat") {
-    return await sendRoomChatBubble(params.text || "");
-  }
-  if (action === "together_events") {
-    return {
-      chat_connected: Boolean(nimConnectedRoom),
-      chat_note: nimLastNote,
-      messages: roomChatHistory.slice(-30)
-    };
   }
   if (action === "debug_dms") {
     const targetUid = params.user_id || uUid;
@@ -976,8 +666,8 @@ const NETEASE_HTML = `<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="hero">
-    <h2>🎧 北离 × 南心 · 网易云音乐绑定 (Sealos 广州直连版)</h2>
-    <div style="font-size:13px;opacity:0.9">已开启 6 秒自动接邀请 + 房间聊天框北离自动秒回（无需切回 Kelivo 提醒！）</div>
+    <h2>🎧 北离 × 南心 · 网易云音乐绑定 (Sealos 零占容极速版)</h2>
+    <div style="font-size:13px;opacity:0.9">已开启 6 秒自动接邀请 + 网易云私信自动秒回（彻底解决 100Mi 空间限制！）</div>
   </div>
 
   <div class="card">
@@ -1091,7 +781,6 @@ async function checkTogether(){
     const s = d.song || {};
     document.getElementById('room-box').innerHTML =
       '<div style="color:#69db7c;font-weight:600">🟢 北离已在「一起听」房间内 (房号: ' + d.room_id + ')</div>' +
-      '<div style="font-size:12px;color:#ffd43b;margin-top:4px">💬 聊天室状态：' + (d.chat_note || '') + '</div>' +
       '<div style="margin-top:6px">🎵 正在播放：<b>' + (s.name||'未知') + '</b> - ' + (s.artist||'') + ' (' + d.play_status + ' · ' + d.progress_sec + 's)</div>' +
       '<pre style="background:#18181c;padding:10px;border-radius:8px;margin-top:8px;white-space:pre-wrap;font-size:12px;color:#ffd43b">' + (d.current_lyrics||'暂无歌词') + '</pre>';
   }
