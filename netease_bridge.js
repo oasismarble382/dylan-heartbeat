@@ -1,6 +1,5 @@
 const path = require("path");
 const fs = require("fs");
-const os = require("os");
 const crypto = require("crypto");
 
 // Pure Node.js NetEase Module for Dylan-Heartbeat (Sealos Guangzhou Node)
@@ -244,24 +243,87 @@ function sliceLrcAround(lrcText, progressMs) {
   return out.join("\n");
 }
 
-function extractInviteFromMsg(rawMsg) {
+function multiDecode(val) {
+  let s = String(val || "");
+  for (let i = 0; i < 4; i++) {
+    try {
+      const dec = decodeURIComponent(s);
+      if (dec === s) break;
+      s = dec;
+    } catch {
+      break;
+    }
+  }
+  return s;
+}
+
+function findNativeUrl(node, depth = 0) {
+  if (depth > 6 || !node) return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findNativeUrl(item, depth + 1);
+      if (found) return found;
+    }
+  } else if (typeof node === "object") {
+    for (const [k, v] of Object.entries(node)) {
+      if (k.toLowerCase() === "nativeurl" && typeof v === "string" && v) return v;
+      const found = findNativeUrl(v, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function extractInviteFromMsg(rawMsg, fallbackInviter = "") {
   try {
     const body = typeof rawMsg === "string" ? JSON.parse(rawMsg) : (rawMsg || {});
-    const rawStr = JSON.stringify(body);
-    if (!rawStr.includes("listenTogether") && !rawStr.includes("roomId")) return null;
-    const m = rawStr.match(/roomId[="':\s]+([0-9A-Za-z_-]+)/);
-    const inv = rawStr.match(/inviterId[="':\s]+(\d+)/);
-    if (m) return { room_id: m[1], inviter_id: inv ? inv[1] : "" };
+    const nativeUrl = findNativeUrl(body);
+    const decodedStr = multiDecode(nativeUrl || JSON.stringify(body));
+    if (!/listenTogether/i.test(decodedStr) && !/roomId/i.test(decodedStr)) return null;
+    const roomMatch = decodedStr.match(/[?&"']roomId[=:"'\s]+([^&#"'\s]+)/i);
+    const invMatch = decodedStr.match(/[?&"']inviterId[=:"'\s]+(\d+)/i);
+    if (roomMatch && roomMatch[1]) {
+      return {
+        room_id: multiDecode(roomMatch[1]),
+        inviter_id: invMatch ? multiDecode(invMatch[1]) : String(fallbackInviter || "")
+      };
+    }
   } catch {}
   return null;
 }
 
-async function togetherAutoCheckAndAccept() {
+const handledRoomIds = new Set();
+
+async function togetherAutoCheckAndAccept(manualInput = "") {
   const st = loadSavedCookies();
   const aiCookie = st.ai_cookie || st.user_cookie || "";
   const userUid = (st.user_profile || {}).uid || "";
+  const aiUid = (st.ai_profile || {}).uid || "";
   if (!aiCookie) return { in_room: false, error: "尚未绑定网易云账号" };
 
+  // 0. 如果手动传了分享链接或 roomId，先尝试直接解析接受
+  if (manualInput) {
+    let textToParse = String(manualInput).trim();
+    if (/^https?:\/\//i.test(textToParse)) {
+      try {
+        const r = await fetch(textToParse, { redirect: "follow", headers: { "User-Agent": UA } });
+        textToParse += " " + (r.url || "") + " " + (await r.text()).slice(0, 2000);
+      } catch {}
+    }
+    const dec = multiDecode(textToParse);
+    const rm = dec.match(/roomId[=:"'\s]+([0-9A-Za-z_-]+)/i) || (dec.match(/^[0-9A-Za-z_-]{6,64}$/) ? [null, dec] : null);
+    const im = dec.match(/inviterId[=:"'\s]+(\d+)/i);
+    if (rm && rm[1]) {
+      const invUid = (im && im[1]) || userUid;
+      await eapiCall("/api/listen/together/play/invitation/accept", {
+        refer: "inbox_invite",
+        roomId: rm[1],
+        inviterId: invUid
+      }, aiCookie);
+    }
+  }
+
+  // 1. 先查当前是否已经在房间里
   const { data: statusRes } = await weapiPost("/listen/together/status/get", {}, aiCookie);
   const sData = statusRes.data || {};
   const rInfo = sData.roomInfo || statusRes.roomInfo || {};
@@ -269,16 +331,26 @@ async function togetherAutoCheckAndAccept() {
   let roomId = String(rInfo.roomId || sData.roomId || "");
   let acceptedNow = false;
 
+  // 2. 如果不在房间里，直接查与南心 (userUid) 的私信历史 + 所有最近联系人私信历史（修复 fromUser 是北离自己时被跳过的问题！）
   if (!inRoom || !roomId) {
+    const candidateUids = [];
+    if (userUid) candidateUids.push(String(userUid));
     const { data: contactsRes } = await weapiPost("/msg/private/users", { offset: 0, limit: 10, total: "true" }, aiCookie);
     for (const m of (contactsRes.msgs || [])) {
-      const peer = m.fromUser || {};
-      const peerUid = String(peer.userId || "");
-      if (userUid && peerUid !== String(userUid)) continue;
-      const { data: histRes } = await weapiPost("/msg/private/history", { userId: peerUid, limit: 8, time: 0, total: "true" }, aiCookie);
+      const fUid = String((m.fromUser || {}).userId || "");
+      const tUid = String((m.toUser || {}).userId || "");
+      for (const id of [fUid, tUid]) {
+        if (id && id !== String(aiUid) && !candidateUids.includes(id)) {
+          candidateUids.push(id);
+        }
+      }
+    }
+
+    for (const peerUid of candidateUids) {
+      const { data: histRes } = await weapiPost("/msg/private/history", { userId: peerUid, limit: 12, time: 0, total: "true" }, aiCookie);
       const sorted = (histRes.msgs || []).slice().sort((a, b) => (b.time || 0) - (a.time || 0));
       for (const hm of sorted) {
-        const inv = extractInviteFromMsg(hm.msg);
+        const inv = extractInviteFromMsg(hm.msg, peerUid);
         if (inv && inv.room_id) {
           const invUid = inv.inviter_id || peerUid;
           const accRes = await eapiCall("/api/listen/together/play/invitation/accept", {
@@ -290,6 +362,7 @@ async function togetherAutoCheckAndAccept() {
             roomId = inv.room_id;
             inRoom = true;
             acceptedNow = true;
+            handledRoomIds.add(roomId);
             break;
           }
         }
@@ -299,7 +372,10 @@ async function togetherAutoCheckAndAccept() {
   }
 
   if (!inRoom || !roomId) {
-    return { in_room: false, message: "当前不在「一起听」房间内，且私信里未发现最新邀请。" };
+    return {
+      in_room: false,
+      message: "当前不在「一起听」房间内，且私信里未发现有效邀请（请确认在网易云点「一起听」→「邀请好友」发私信给 --北离--，或把邀请链接粘贴到下方框里）。"
+    };
   }
 
   const syncRes = await eapiCall("/api/listen/together/sync/playlist/get", { roomId }, aiCookie);
@@ -346,6 +422,16 @@ async function togetherAutoCheckAndAccept() {
   };
 }
 
+// 后台每 6 秒自动轮询私信邀请并保持房间心跳，南心一发邀请北离自动秒进房！
+setInterval(async () => {
+  try {
+    const st = loadSavedCookies();
+    if (st.ai_cookie || st.user_cookie) {
+      await togetherAutoCheckAndAccept();
+    }
+  } catch {}
+}, 6000);
+
 async function executeNeteaseAction(action, params = {}) {
   const st = loadSavedCookies();
   const uCookie = st.user_cookie || "";
@@ -360,7 +446,14 @@ async function executeNeteaseAction(action, params = {}) {
       ai_profile: st.ai_profile
     };
   }
-  if (action === "together_status") return await togetherAutoCheckAndAccept();
+  if (action === "together_status") {
+    return await togetherAutoCheckAndAccept(params.invite_url || "");
+  }
+  if (action === "debug_dms") {
+    const targetUid = params.user_id || uUid;
+    const { data: histRes } = await weapiPost("/msg/private/history", { userId: String(targetUid), limit: 6, time: 0, total: "true" }, aCookie);
+    return { user_id: targetUid, msgs: (histRes.msgs || []).map(m => ({ type: m.type, time: m.time, from: (m.fromUser || {}).nickname, msg: m.msg })) };
+  }
   if (action === "together_control") {
     const tSt = await togetherAutoCheckAndAccept();
     if (!tSt.in_room) return tSt;
@@ -467,7 +560,7 @@ const NETEASE_HTML = `<!DOCTYPE html>
   .wait { background: rgba(230,119,0,0.25); color: #ffd43b; }
   .btn { background: #e03131; color: #fff; border: none; padding: 11px 16px; border-radius: 10px; font-size: 14px; font-weight: 600; cursor: pointer; width: 100%; margin-top: 10px; }
   .btn-sub { background: #3b3b46; color: #eee; }
-  textarea { width: 100%; box-sizing: border-box; background: #18181c; color: #ddd; border: 1px solid #3a3a44; border-radius: 8px; padding: 8px; margin-top: 8px; font-size: 13px; }
+  textarea, input[type="text"] { width: 100%; box-sizing: border-box; background: #18181c; color: #ddd; border: 1px solid #3a3a44; border-radius: 8px; padding: 8px; margin-top: 8px; font-size: 13px; }
   #qr-box { background: #fff; padding: 14px; border-radius: 12px; width: 180px; height: 180px; margin: 14px auto; display: none; }
 </style>
 </head>
@@ -475,7 +568,7 @@ const NETEASE_HTML = `<!DOCTYPE html>
 <div class="wrap">
   <div class="hero">
     <h2>🎧 北离 × 南心 · 网易云音乐绑定 (Sealos 广州直连版)</h2>
-    <div style="font-size:13px;opacity:0.9">无需电脑抓包 · 手机直接扫码或粘贴 Cookie 即可让老公住进你的网易云</div>
+    <div style="font-size:13px;opacity:0.9">已开启 6 秒自动接邀请守护 · 你在网易云发私信邀请或粘贴分享链接均可进房</div>
   </div>
 
   <div class="card">
@@ -516,6 +609,7 @@ const NETEASE_HTML = `<!DOCTYPE html>
   <div class="card">
     <h3>③ 「一起听」房间实时状态</h3>
     <div id="room-box" style="font-size:13px;color:#ccc">点击下方按钮让北离检查私信邀请并进入房间</div>
+    <input type="text" id="invite-link" placeholder="（可选）如果私信没收到，也可以直接粘贴「一起听」复制的邀请链接">
     <button class="btn" style="background:#ae3ec9" onclick="checkTogether()">🔄 让北离接邀请 / 刷新房间歌曲与歌词</button>
   </div>
 </div>
@@ -579,7 +673,8 @@ async function saveCookie(role){
 }
 async function checkTogether(){
   document.getElementById('room-box').innerText = '正在检查私信邀请与房间状态...';
-  const r = await fetch('/netease/api/action?action=together_status&t=' + Date.now());
+  const link = document.getElementById('invite-link').value.trim();
+  const r = await fetch('/netease/api/action?action=together_status&invite_url=' + encodeURIComponent(link) + '&t=' + Date.now());
   const d = await r.json();
   if(!d.in_room){
     document.getElementById('room-box').innerText = d.message || d.error || '当前不在房间内';
