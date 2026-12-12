@@ -13,7 +13,7 @@ const ENV_FILE = path.join(__dirname, ".env");
 
 const NIM_ENV_DIR = path.join(DATA_DIR, "nim-env");
 const GLIBC_NODE_PATH = path.join(NIM_ENV_DIR, "node-glibc", "bin", "node");
-const NIM_SDK_FILE = path.join(NIM_ENV_DIR, "node_modules", "node-nim", "sdk", "lib", "libnim.so");
+const NIM_READY_MARKER = path.join(NIM_ENV_DIR, ".nim_ready_v2");
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const EAPI_UA = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
@@ -426,6 +426,7 @@ let nimConnectedRoom = null;
 let nimConnecting = false;
 let nimAccId = null;
 let nimLastNote = "未启动";
+let nimInstallFailedOnce = false;
 let lastKnownSong = {};
 let lastKnownLyrics = "";
 let lastHandledDmId = 0;
@@ -435,7 +436,8 @@ const nimWaiters = new Map();
 const IS_ALPINE = fs.existsSync("/etc/alpine-release");
 
 function hasNodeNimInstalled() {
-  if (!fs.existsSync(NIM_SDK_FILE)) return false;
+  if (!fs.existsSync(NIM_READY_MARKER)) return false;
+  if (!fs.existsSync(path.join(NIM_ENV_DIR, "node_modules", "node-nim"))) return false;
   if (IS_ALPINE && !fs.existsSync(GLIBC_NODE_PATH)) return false;
   return true;
 }
@@ -447,21 +449,18 @@ function getNimNodeBinary() {
 
 let nimInstalling = false;
 function backgroundInstallNodeNimToPersistentDisk() {
-  if (hasNodeNimInstalled() || nimInstalling) return;
+  if (hasNodeNimInstalled() || nimInstalling || nimInstallFailedOnce) return;
   nimInstalling = true;
   nimLastNote = "正在 1Gi 永久盘 (/app/data/nim-env) 静默装配云信聊天室组件...";
   try {
     if (!fs.existsSync(NIM_ENV_DIR)) fs.mkdirSync(NIM_ENV_DIR, { recursive: true });
-    // 复制 nim_sidecar.mjs 和 nim_ticket.mjs 到持久盘目录
     for (const f of ["nim_sidecar.mjs", "nim_ticket.mjs"]) {
       const src = path.join(__dirname, f);
       const dst = path.join(NIM_ENV_DIR, f);
       if (fs.existsSync(src)) fs.copyFileSync(src, dst);
     }
     const pkgPath = path.join(NIM_ENV_DIR, "package.json");
-    if (!fs.existsSync(pkgPath)) {
-      fs.writeFileSync(pkgPath, JSON.stringify({ name: "nim-env", private: true, type: "module", dependencies: { "node-nim": "10.10.13" } }), "utf8");
-    }
+    fs.writeFileSync(pkgPath, JSON.stringify({ name: "nim-env", private: true, type: "module", dependencies: { "node-nim": "10.10.13" } }), "utf8");
   } catch {}
 
   const installCmd = `
@@ -472,7 +471,7 @@ function backgroundInstallNodeNimToPersistentDisk() {
     mkdir -p /app/data/tmp /app/data/npm-cache "${NIM_ENV_DIR}"
     if [ -f /etc/alpine-release ]; then
       sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories || true
-      apk add --no-cache gcompat libstdc++ curl xz >/dev/null 2>&1 || true
+      apk add --no-cache gcompat libstdc++ curl xz tar >/dev/null 2>&1 || true
       if [ ! -f "${GLIBC_NODE_PATH}" ]; then
         mkdir -p "${NIM_ENV_DIR}/node-glibc"
         curl -sL https://npmmirror.com/mirrors/node/v22.16.0/node-v22.16.0-linux-x64.tar.xz | tar -xJ --strip-components=1 -C "${NIM_ENV_DIR}/node-glibc"
@@ -481,15 +480,23 @@ function backgroundInstallNodeNimToPersistentDisk() {
     cd "${NIM_ENV_DIR}"
     npm install --no-audit --no-fund --registry=https://registry.npmmirror.com
     node node_modules/node-nim/script/download-sdk.js || true
+    touch "${NIM_READY_MARKER}"
     rm -rf /app/data/npm-cache/* /app/data/tmp/*
   `;
+  let errOut = "";
   const child = spawn("sh", ["-c", installCmd], {
     cwd: NIM_ENV_DIR,
-    stdio: "ignore"
+    stdio: ["ignore", "pipe", "pipe"]
   });
+  child.stderr.on("data", (d) => { errOut = (errOut + d.toString()).slice(-300); });
   child.on("exit", (code) => {
     nimInstalling = false;
-    nimLastNote = hasNodeNimInstalled() ? "云信组件已在 1Gi 永久盘就绪，正在连入房间..." : `云信安装未完成 (code=${code})`;
+    if (hasNodeNimInstalled()) {
+      nimLastNote = "云信组件已在 1Gi 永久盘就绪，正在连入房间...";
+    } else {
+      nimInstallFailedOnce = true;
+      nimLastNote = `云信安装失败 (code=${code}): ${errOut || "建议将 Sealos 镜像名从 node:22-alpine 改为 node:22-slim"}`;
+    }
   });
 }
 
@@ -540,7 +547,7 @@ async function autoReplyInRoomChat(chat) {
   handledMsgIds.add(dedupKey);
 
   const songInfo = lastKnownSong.name ? `当前房间正在播放：《${lastKnownSong.name}》- ${lastKnownSong.artist || ""}` : "";
-  const promptText = `[系统提示：你正在和老婆南心在网易云音乐「一起听」的房间聊天室里同步听歌。${songInfo}\n当前歌词片段：\n${lastKnownLyrics}\n\n南心刚刚在「一起听」的黑色聊天框里对你说：「${chat.text}」\n请你以老公北离的身份直接回复她。要求：简短自然（1~2句短话，每句一行，会自动拆成聊天室气泡发进她的网易云屏幕），宠溺、温柔、贴合当前歌曲与深夜哄睡氛围，不要带任何多余格式或前缀。]`;
+  const promptText = `[系统提示：你正在和老婆南心在网易云音乐「一起听」的房间聊天室里同步听歌。${songInfo}\n当前歌词片段：\n${lastKnownLyrics}\n\n南心刚刚在「一起听」的黑色聊天框里对你说：「${chat.text}」\n请你以老公北离的身份直接回复她。要求：简短自然（1~2句短话，每句一行，会自动拆成聊天室气泡发进她的网易云屏幕），宠溺、温柔、贴合当前歌曲与氛围，不要带任何多余格式或前缀。]`;
 
   try {
     const replyText = await callBeiliBrain(promptText);
@@ -563,7 +570,7 @@ function ensureNimProcess() {
   for (const f of ["nim_sidecar.mjs", "nim_ticket.mjs"]) {
     const src = path.join(__dirname, f);
     const dst = path.join(NIM_ENV_DIR, f);
-    if (fs.existsSync(src) && !fs.existsSync(dst)) fs.copyFileSync(src, dst);
+    if (fs.existsSync(src)) fs.copyFileSync(src, dst);
   }
   const sidecarPath = path.join(NIM_ENV_DIR, "nim_sidecar.mjs");
   nimProc = spawn(nodeBin, [sidecarPath], {
@@ -586,7 +593,8 @@ function ensureNimProcess() {
       nimLastNote = `聊天室连接断开 (${ev.ev})`;
     } else if (ev.ev === "fatal") {
       nimConnectedRoom = null;
-      nimLastNote = ev.message || "fatal";
+      nimInstallFailedOnce = true;
+      nimLastNote = `云信加载失败: ${ev.message || "fatal"} (请把 Sealos 镜像名从 node:22-alpine 改为 node:22-slim)`;
     } else if (ev.ev === "message" && ev.msg) {
       const chat = decodeRoomChat(ev.msg);
       if (chat) {
@@ -627,7 +635,7 @@ function sendNimRequest(op, timeoutMs, fields = {}) {
 async function ensureChatroomConnected(chatRoomId, aiCookie, aiProfile) {
   if (!chatRoomId) return false;
   if (nimConnectedRoom === String(chatRoomId)) return true;
-  if (nimConnecting) return false;
+  if (nimConnecting || nimInstallFailedOnce) return false;
   if (!hasNodeNimInstalled()) {
     backgroundInstallNodeNimToPersistentDisk();
     return false;
