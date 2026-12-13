@@ -47,6 +47,11 @@ try {
 } catch (e) {
   console.warn("Memo Space not loaded:", e.message);
 }
+try {
+  require("./piggy_bank").registerPiggyBankRoutes(app);
+} catch (e) {
+  console.warn("Piggy Bank not loaded:", e.message);
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const TIME_ZONE = resolveTimeZone();
@@ -233,7 +238,7 @@ function parseTimestampLabel(value) {
 
 function stripLeadingTimestamp(content) {
   return String(content || "")
-    .replace(/^（?\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]?)\d{1,2}[:：]\d{2}[）\s]*/, "")
+    .replace(/^（?\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]?)\d{1,2}[:：](\d{2})[）\s]*/, "")
     .trim();
 }
 
@@ -1155,9 +1160,10 @@ const html = `<!DOCTYPE html>
     <div class="subtitle">Runtime · AI Residency</div>
 
     <div class="quick-nav">
+      <a href="/piggy">🐷 打工存钱罐</a>
       <a href="/book-forge">📖 Book Forge</a>
-      <a href="/memo">🌸 云端共享备忘录</a>
-      <a href="/netease">🎵 网易云一起听</a>
+      <a href="/memo">🌸 云端备忘录</a>
+      <a href="/netease">🎵 网易云</a>
     </div>
 
     <div class="status">
@@ -1254,7 +1260,7 @@ const html = `<!DOCTYPE html>
     </div>
 
     <button onclick="restartServices()" class="restart">一键重启 / 热更最新代码</button>
-    <div class="note">点击重启会自动拉取 GitHub 最新模块（含 Book Forge 与云端备忘录）并刷新网关</div>
+    <div class="note">点击重启会自动拉取 GitHub 最新模块（含存钱罐、Book Forge 与云端备忘录）并刷新网关</div>
   </div>
 
   <script>

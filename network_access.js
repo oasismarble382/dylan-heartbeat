@@ -27,6 +27,7 @@ function decideRequestAccess({
     requestPath.startsWith("/netease") ||
     requestPath.startsWith("/book-forge") ||
     requestPath.startsWith("/memo") ||
+    requestPath.startsWith("/piggy") ||
     requestPath === "/healthz" ||
     requestPath === "/test-bark"
   ) {
