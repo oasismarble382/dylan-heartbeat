@@ -42,6 +42,11 @@ try {
 } catch (e) {
   console.warn("Book Forge not loaded:", e.message);
 }
+try {
+  require("./memo_space").registerMemoSpaceRoutes(app);
+} catch (e) {
+  console.warn("Memo Space not loaded:", e.message);
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const TIME_ZONE = resolveTimeZone();
@@ -50,13 +55,9 @@ const IS_RAILWAY_RUNTIME = Boolean(
   process.env.RAILWAY_PROJECT_ID ||
   process.env.RAILWAY_SERVICE_ID
 );
-// 批注 2026-08-10：默认路径仍是项目目录，保护本机/VPS 旧部署；Railway 挂载 Volume 后
-// DATA_DIR（或平台提供的 RAILWAY_VOLUME_MOUNT_PATH）统一承载时间线、时间戳、预设和日记。
 const DATA_DIR = ensureDataDir();
 const TIMELINE_FILE = runtimeFile("enhanced_messages.json");
 const TIMESTAMP_DB_FILE = runtimeFile("message_timestamps.json");
-// 批注 2026-07-17：管理页保存 .env 后要让 PM2 刷新进程环境；保留原进程名，
-// 只补 --update-env，避免用户改完推送配置却继续运行旧值。
 const DEFAULT_RESTART_COMMAND = "pm2 restart gateway wake-up --update-env";
 
 function readBooleanEnv(key, fallback = false) {
@@ -66,8 +67,6 @@ function readBooleanEnv(key, fallback = false) {
 }
 
 function configuredModelName() {
-  // 批注 2026-07-15：/v1/models 要暴露部署者实际配置的模型名；
-  // 不能继续硬编码示例模型，否则 Kelivo 模型选择会和真实上游不一致。
   return String(readEnvValue("MODEL_NAME") || process.env.MODEL_NAME || "gateway-model").trim() || "gateway-model";
 }
 
@@ -75,8 +74,6 @@ function configuredModelName() {
 // 多模态消息处理
 // ========================
 function shouldForwardMultimodalContent() {
-  // 批注 2026-07-15：默认把 Kelivo 的图片 content 数组原样交给视觉模型；
-  // 如果上游不是多模态模型，部署者仍可显式设 MULTIMODAL_MODE=text 退回旧的 [图片] 占位模式。
   const mode = (readEnvValue("MULTIMODAL_MODE") || process.env.MULTIMODAL_MODE || "passthrough").trim().toLowerCase();
   return !["text", "plain", "placeholder", "false", "off", "0"].includes(mode);
 }
@@ -121,7 +118,7 @@ function normalizeContentToText(content) {
         if (isFileContentPart(part)) return "[文件]";
         return "";
       })
-            .filter(Boolean);
+      .filter(Boolean);
     return parts.join("\n");
   }
 
@@ -248,14 +245,12 @@ const MONTH_MAP = {
 function parseTimestampLabel(value) {
   const text = String(value || "");
 
-  // 1. 优先匹配 Kelivo 尾部的 <current_time>Sun 2026-12-13 18:37:26</current_time> 或 <current_time>2026-12-13 18:37</current_time>
   const tagIsoMatch = text.match(/<current_time>[^<]*?(\d{4})([-/])(\d{1,2})\2(\d{1,2})\s+(\d{1,2})[:：](\d{2})/i);
   if (tagIsoMatch) {
     const [, yyyy, , month, day, hour, minute] = tagIsoMatch;
     return zonedWallTimeToDate({ year: yyyy, month, day, hour, minute }, TIME_ZONE);
   }
 
-  // 兼容英文月份格式 <current_time>Sun Dec 13 2026 18:37:26</current_time>
   const tagEnMatch = text.match(/<current_time>[^<]*?\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(?:(\d{4})\s+)?(\d{1,2}):(\d{2})(?::\d{2})?(?:\s+(\d{4}))?/i);
   if (tagEnMatch) {
     const mon = MONTH_MAP[tagEnMatch[1].toLowerCase()];
@@ -266,7 +261,6 @@ function parseTimestampLabel(value) {
     if (mon) return zonedWallTimeToDate({ year: yyyy, month: mon, day, hour, minute }, TIME_ZONE);
   }
 
-  // 2. 匹配常规 YYYY-MM-DD HH:mm 前缀
   const match = text.match(/（?\s*(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[ T]?)(\d{1,2})[:：](\d{2})/);
   if (!match) return null;
   const [, yyyy, , month, day, hour, minute] = match;
@@ -603,7 +597,6 @@ app.post("/v1/chat/completions", async (req, reply) => {
       if (msg.role === "system") continue;
       if (msg.role === "tool") continue;
       let ts = extractTimestamp(normalizeContentToText(msg.content));
-      // 如果最后一条 user 消息没有可解析的时间前缀，自动用当前请求到达时间兜底，彻底治愈 wake_up 卡在旧时间戳的问题
       if (!ts && msg.role === "user" && idx === kelivoMessages.length - 1) {
         ts = new Date(nowIso);
       }
@@ -653,7 +646,6 @@ app.post("/v1/chat/completions", async (req, reply) => {
       messages: summarizeMessagesForLog(llmMessages)
     }));
 
-    // ---- 自动修复不完整的 tool 调用（双向清理） ----
     const removeSet = new Set();
 
     for (let i = 0; i < llmMessages.length; i++) {
@@ -997,21 +989,23 @@ const html = `<!DOCTYPE html>
 
     .quick-nav {
       display: flex;
-      gap: 10px;
+      gap: 8px;
       margin-bottom: 20px;
+      flex-wrap: wrap;
     }
     .quick-nav a {
       flex: 1;
       text-align: center;
       text-decoration: none;
-      padding: 10px 12px;
+      padding: 10px 8px;
       border-radius: 12px;
       background: rgba(255, 245, 248, 0.85);
       border: 1px solid rgba(216, 160, 173, 0.45);
       color: #8a4a58;
       font-size: 12px;
       font-weight: 600;
-      letter-spacing: 1px;
+      letter-spacing: 0.5px;
+      white-space: nowrap;
     }
 
     .status {
@@ -1241,7 +1235,8 @@ const html = `<!DOCTYPE html>
     <div class="subtitle">Runtime · AI Residency</div>
 
     <div class="quick-nav">
-      <a href="/book-forge">📖 Cove Book Forge 书炉</a>
+      <a href="/book-forge">📖 Book Forge</a>
+      <a href="/memo">🌸 云端共享备忘录</a>
       <a href="/netease">🎵 网易云一起听</a>
     </div>
 
@@ -1339,7 +1334,7 @@ const html = `<!DOCTYPE html>
     </div>
 
     <button onclick="restartServices()" class="restart">一键重启 / 热更最新代码</button>
-    <div class="note">点击重启会自动拉取 GitHub 最新模块（含 Book Forge）并刷新网关</div>
+    <div class="note">点击重启会自动拉取 GitHub 最新模块（含 Book Forge 与云端备忘录）并刷新网关</div>
   </div>
 
   <script>
@@ -1619,11 +1614,15 @@ app.get("/test-bark", { preHandler: basicAuth }, async (req, reply) => {
   reply.send({ success: true });
 });
 
-app.get("/admin/test-bark", { preHandler: basicAuth }, async (req, reply) => {
+app.get("/admin/test-bark", { preHandler:BasicAuthFallback() }, async (req, reply) => {
   const formattedTime = formatDateTimeInTimeZone(new Date(), TIME_ZONE);
   appendSpecialEvent(`（${formattedTime} 刚刚给用户发了 Bark：这是一条测试推送。）`);
   reply.send({ success: true });
 });
+
+function BasicAuthFallback() {
+  return basicAuth;
+}
 
 // ========================
 // 启动服务
@@ -1639,7 +1638,7 @@ app.listen({ port: PORT, host: "0.0.0.0" }, (err, address) => {
     persistent_data: Boolean(process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH),
     target_url_configured: Boolean(readEnvValue("TARGET_API_URL")),
     target_key_configured: Boolean(readEnvValue("TARGET_API_KEY")),
-    model_configured: Boolean(readEnvValue("MODEL_NAME")),
+    model_configured: Boolean(process.env.MODEL_NAME")),
     gateway_key_configured: Boolean(readEnvValue("GATEWAY_API_KEY")),
     data_dir_ready: fs.existsSync(DATA_DIR)
   }));
