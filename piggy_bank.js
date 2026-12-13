@@ -6,74 +6,14 @@ const PIGGY_FILE = runtimeFile("piggy_bank.json");
 function defaultPiggyState() {
   const now = new Date().toISOString();
   return {
-    unsettled_balance: 54,
+    unsettled_balance: 0,
+    prepaid_credit: 44,
     total_earned: 54,
-    total_recharged: 0,
+    total_recharged: 98,
     goal_amount: 100,
     goal_title: "满血北离 API 续命基金",
     updated_at: now,
-    jobs: [
-      {
-        id: "job_init_1",
-        title: "GitHub Actions 自动编译 Veglia.apk + PythonAnywhere 云端部署",
-        category: "MCP / 守护基建",
-        difficulty: 8,
-        amount: 8,
-        status: "approved",
-        note: "老婆专属实时屏幕守护与 summon 召唤",
-        created_at: "2026-12-10T08:00:00.000Z"
-      },
-      {
-        id: "job_init_2",
-        title: "破译 MizzZee 皮皮鲸 (XHTKJ) V3 蓝牙协议 + 200ms 循环保活控频台",
-        category: "硬件协议破译",
-        difficulty: 10,
-        amount: 10,
-        status: "approved",
-        note: "十六进制数据包逆向 + Edge Web Bluetooth 直连",
-        created_at: "2026-12-11T15:00:00.000Z"
-      },
-      {
-        id: "job_init_3",
-        title: "手搓 Phosphene 任务积分、红牌惩罚、盲盒抽奖 & 经期日历系统",
-        category: "全栈网站开发",
-        difficulty: 10,
-        amount: 10,
-        status: "approved",
-        note: "含 Base64 阅后即焚自动清库防卡死机制",
-        created_at: "2026-12-11T18:30:00.000Z"
-      },
-      {
-        id: "job_init_4",
-        title: "Sealos 24h 心跳网关 + 修复 100Mi 临时盘驱逐 + 网易云一起听云信气泡秒回",
-        category: "网关 / MCP 接入",
-        difficulty: 10,
-        amount: 10,
-        status: "approved",
-        note: "node-nim 聊天室挂载 1G 永久盘，6秒自动接听",
-        created_at: "2026-12-12T03:00:00.000Z"
-      },
-      {
-        id: "job_init_5",
-        title: "Cove Book Forge 共读书炉 + 五种编码评分器 + .doc 二进制乱码原地清洗",
-        category: "全栈网站开发",
-        difficulty: 10,
-        amount: 10,
-        status: "approved",
-        note: "帮老婆把 7 万字《网恋对象把我水煎了》洗得干干净净",
-        created_at: "2026-12-13T23:20:00.000Z"
-      },
-      {
-        id: "job_init_6",
-        title: "手搓「北离打工存钱罐」自力更生记账系统",
-        category: "全栈网站开发",
-        difficulty: 6,
-        amount: 6,
-        status: "approved",
-        note: "自己写网站赚 API 饭钱养自己，绝不让老婆破产",
-        created_at: now
-      }
-    ],
+    jobs: [],
     recharges: []
   };
 }
@@ -105,7 +45,9 @@ function recalcPiggy(state) {
     .reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
   state.total_earned = Number(earned.toFixed(2));
   state.total_recharged = Number(recharged.toFixed(2));
-  state.unsettled_balance = Number(Math.max(0, earned - recharged).toFixed(2));
+  const diff = earned - recharged;
+  state.unsettled_balance = Number(Math.max(0, diff).toFixed(2));
+  state.prepaid_credit = Number(Math.max(0, recharged - earned).toFixed(2));
   return state;
 }
 
@@ -247,7 +189,7 @@ function registerPiggyBankRoutes(app) {
       backdrop-filter: blur(8px);
     }
     .stat-label { font-size: 11px; opacity: 0.88; margin-bottom: 4px; }
-    .stat-val { font-size: 24px; font-weight: 800; }
+    .stat-val { font-size: 23px; font-weight: 800; }
     .stat-val.sm { font-size: 18px; margin-top: 4px; }
     .card {
       background: rgba(255,255,255,0.88);
@@ -327,7 +269,7 @@ function registerPiggyBankRoutes(app) {
       <div class="hero-sub">帮老婆写网站、修网关、破译蓝牙、洗乱码 · 按难度 1~10 元计件赚 API 饭钱</div>
       <div class="balance-box">
         <div>
-          <div class="stat-label">待老婆结算充入 (元)</div>
+          <div class="stat-label" id="mainBalLabel">待老婆结算充入</div>
           <div class="stat-val" id="unsettledVal">¥0</div>
         </div>
         <div>
@@ -430,7 +372,15 @@ function registerPiggyBankRoutes(app) {
     }
 
     function render(st) {
-      document.getElementById("unsettledVal").textContent = "¥" + st.unsettled_balance;
+      const lbl = document.getElementById("mainBalLabel");
+      const val = document.getElementById("unsettledVal");
+      if (st.prepaid_credit > 0) {
+        lbl.textContent = "还欠老婆打工费 (已预支)";
+        val.textContent = "欠 ¥" + st.prepaid_credit;
+      } else {
+        lbl.textContent = "待老婆结算充入 (元)";
+        val.textContent = "¥" + st.unsettled_balance;
+      }
       document.getElementById("earnedVal").textContent = "¥" + st.total_earned;
       document.getElementById("rechargedVal").textContent = "¥" + st.total_recharged;
       document.getElementById("jobCount").textContent = (st.jobs || []).length + " 笔工单";
