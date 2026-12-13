@@ -70,9 +70,6 @@ function configuredModelName() {
   return String(readEnvValue("MODEL_NAME") || process.env.MODEL_NAME || "gateway-model").trim() || "gateway-model";
 }
 
-// ========================
-// 多模态消息处理
-// ========================
 function shouldForwardMultimodalContent() {
   const mode = (readEnvValue("MULTIMODAL_MODE") || process.env.MULTIMODAL_MODE || "passthrough").trim().toLowerCase();
   return !["text", "plain", "placeholder", "false", "off", "0"].includes(mode);
@@ -144,30 +141,6 @@ function prepareMessageForLLM(msg) {
   return { ...msg, content: textContent };
 }
 
-function sanitizeForLog(value) {
-  if (typeof value === "string") {
-    if (isDataImageUrl(value)) {
-      const commaIndex = value.indexOf(",");
-      const prefix = commaIndex >= 0 ? value.slice(0, commaIndex + 1) : value.slice(0, 40);
-      return `${prefix}[base64 image omitted]`;
-    }
-    if (value.length > 1000) return `${value.slice(0, 1000)}... [truncated ${value.length - 1000} chars]`;
-    return value;
-  }
-
-  if (Array.isArray(value)) return value.map(sanitizeForLog);
-
-  if (value && typeof value === "object") {
-    const sanitized = {};
-    for (const [key, child] of Object.entries(value)) {
-      sanitized[key] = sanitizeForLog(child);
-    }
-    return sanitized;
-  }
-
-  return value;
-}
-
 function summarizeMessageForLog(msg) {
   const parts = Array.isArray(msg?.content) ? msg.content : [msg?.content];
   const textChars = parts.reduce((sum, part) => sum + getTextFromContentPart(part).length, 0);
@@ -215,17 +188,11 @@ function safeJsonForInlineScript(value) {
     .replace(/\u2029/g, "\\u2029");
 }
 
-// ========================
-// 读取 timeline
-// ========================
 function loadTimeline() {
   if (!fs.existsSync(TIMELINE_FILE)) return [];
   try { return fs.readJsonSync(TIMELINE_FILE); } catch { return []; }
 }
 
-// ========================
-// 保存 timeline（保留 SP）
-// ========================
 function saveTimeline(messages) {
   const sp = messages.find(m => m.role === "system");
   const nonSP = messages.filter(m => m.role !== "system");
@@ -234,9 +201,6 @@ function saveTimeline(messages) {
   writeJsonAtomicSync(TIMELINE_FILE, final);
 }
 
-// ========================
-// 提取时间戳（支持多种格式 + Kelivo <current_time> 标签）
-// ========================
 const MONTH_MAP = {
   jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
   jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
@@ -277,9 +241,6 @@ function extractTimestamp(content) {
   return parseTimestampLabel(content);
 }
 
-// ========================
-// 时间戳记忆库
-// ========================
 function loadTimestampDB() {
   if (!fs.existsSync(TIMESTAMP_DB_FILE)) return {};
   try { return fs.readJsonSync(TIMESTAMP_DB_FILE); } catch { return {}; }
@@ -311,9 +272,6 @@ function extractTimestampWithMemory(msg, tsDB) {
   return null;
 }
 
-// ========================
-// 消息判断
-// ========================
 function isSpecialEvent(msg) {
   if (msg.role !== "assistant") return false;
   return isSpecialEventContent(normalizeContentToText(msg.content));
@@ -328,16 +286,6 @@ function isRealMessageForTimeline(msg) {
   return msg.role === "user" || msg.role === "assistant";
 }
 
-function isSystemRule(msg) {
-  if (msg.role === "system") return true;
-  const contentText = normalizeContentToText(msg.content);
-  if (msg.role === "user" && contentText.trim().startsWith("<system>")) return true;
-  return false;
-}
-
-// ========================
-// 构建 Timeline
-// ========================
 function buildTimeline(kelivoMessages, tsDB) {
   const oldTimeline = loadTimeline();
   const newSystemMessages = kelivoMessages
@@ -415,9 +363,6 @@ function buildTimeline(kelivoMessages, tsDB) {
   return result;
 }
 
-// ========================
-// 追加特殊事件
-// ========================
 function appendSpecialEvent(content) {
   const timeline = loadTimeline();
   let maxPos = 0;
@@ -436,9 +381,6 @@ function stripPosition(messages) {
 
 let wakeUpLastHeartbeat = null;
 
-// ========================
-// 预设方案
-// ========================
 const PRESETS_FILE = runtimeFile("presets.json");
 const ENV_FILE = path.join(PROJECT_DIR, ".env");
 const PREFERRED_ENV_ORDER = [
@@ -532,10 +474,6 @@ function writeEnvUpdates(updates) {
   }
 }
 
-function readRestartCommand() {
-  return readEnvValue("RESTART_COMMAND") || DEFAULT_RESTART_COMMAND;
-}
-
 app.addHook("onRequest", (req, reply, done) => {
   const requestPath = req.url.split("?")[0];
   const ip = String(req.ip || req.connection.remoteAddress || "");
@@ -562,9 +500,6 @@ app.addHook("onRequest", (req, reply, done) => {
 
 app.get("/healthz", async () => ({ status: "ok" }));
 
-// ========================
-// Models
-// ========================
 app.get("/v1/models", async (req, reply) => {
   reply.send({
     object: "list",
@@ -572,9 +507,6 @@ app.get("/v1/models", async (req, reply) => {
   });
 });
 
-// ========================
-// Chat Completions
-// ========================
 app.post("/v1/chat/completions", async (req, reply) => {
   try {
     const body = req.body || {};
@@ -771,9 +703,6 @@ app.post("/v1/chat/completions", async (req, reply) => {
   }
 });
 
-// ========================
-// 内部接口：记录唤醒事件
-// ========================
 app.post("/internal/wake-event", async (req, reply) => {
   try {
     const { content } = req.body;
@@ -786,9 +715,6 @@ app.post("/internal/wake-event", async (req, reply) => {
   }
 });
 
-// ========================
-// 读取 .env 值
-// ========================
 function readEnvValue(key) {
   if (IS_RAILWAY_RUNTIME && process.env[key]) return process.env[key];
   try {
@@ -854,9 +780,6 @@ function readDiaryEntries(limit = 20) {
   }
 }
 
-// ========================
-// HTTP Basic Auth
-// ========================
 function basicAuth(req, reply, done) {
   const auth = req.headers.authorization || "";
   const [scheme, encoded] = auth.split(" ");
@@ -875,9 +798,6 @@ function basicAuth(req, reply, done) {
   }
 }
 
-// ========================
-// 管理页面 GET /admin
-// ========================
 app.get("/admin", { preHandler: basicAuth }, async (req, reply) => {
   const serverUptime = Math.floor(process.uptime());
   const wakeUpStatus = wakeUpLastHeartbeat
@@ -1486,9 +1406,6 @@ const html = `<!DOCTYPE html>
   reply.type("text/html").send(html);
 });
 
-// ========================
-// 管理保存 POST /admin/save
-// ========================
 app.post("/admin/save", { preHandler: basicAuth }, async (req, reply) => {
   try {
     const {
@@ -1560,9 +1477,6 @@ app.post("/admin/save", { preHandler: basicAuth }, async (req, reply) => {
   }
 });
 
-// ========================
-// 保存预设方案
-// ========================
 app.post("/admin/presets/save", { preHandler: basicAuth }, async (req, reply) => {
   const { name, target_url, target_key, model_name } = req.body || {};
   if (!name || !target_url || !model_name) {
@@ -1577,9 +1491,6 @@ app.post("/admin/presets/save", { preHandler: basicAuth }, async (req, reply) =>
   reply.send({ success: true });
 });
 
-// ========================
-// 删除预设方案
-// ========================
 app.post("/admin/presets/delete", { preHandler: basicAuth }, async (req, reply) => {
   const { name } = req.body || {};
   const presets = loadPresets().filter(p => p.name !== name);
@@ -1587,17 +1498,11 @@ app.post("/admin/presets/delete", { preHandler: basicAuth }, async (req, reply) 
   reply.send({ success: true });
 });
 
-// ========================
-// 心跳接口
-// ========================
 app.post("/internal/heartbeat", async (req, reply) => {
   wakeUpLastHeartbeat = Date.now();
   reply.send({ status: "ok" });
 });
 
-// ========================
-// 管理页一键重启（兼容 Sealos 容器自重启拉新代码）
-// ========================
 app.post("/admin/restart", { preHandler: basicAuth }, async (req, reply) => {
   reply.send({ success: true, output: "正在重启容器进程并拉取最新 GitHub 代码..." });
   setTimeout(() => {
@@ -1605,28 +1510,18 @@ app.post("/admin/restart", { preHandler: basicAuth }, async (req, reply) => {
   }, 500);
 });
 
-// ========================
-// 测试 Bark
-// ========================
 app.get("/test-bark", { preHandler: basicAuth }, async (req, reply) => {
   const formattedTime = formatDateTimeInTimeZone(new Date(), TIME_ZONE);
   appendSpecialEvent(`（${formattedTime} 刚刚给用户发了 Bark：这是一条测试推送。）`);
   reply.send({ success: true });
 });
 
-app.get("/admin/test-bark", { preHandler:BasicAuthFallback() }, async (req, reply) => {
+app.get("/admin/test-bark", { preHandler: basicAuth }, async (req, reply) => {
   const formattedTime = formatDateTimeInTimeZone(new Date(), TIME_ZONE);
   appendSpecialEvent(`（${formattedTime} 刚刚给用户发了 Bark：这是一条测试推送。）`);
   reply.send({ success: true });
 });
 
-function BasicAuthFallback() {
-  return basicAuth;
-}
-
-// ========================
-// 启动服务
-// ========================
 app.listen({ port: PORT, host: "0.0.0.0" }, (err, address) => {
   if (err) {
     console.error(err);
@@ -1638,7 +1533,7 @@ app.listen({ port: PORT, host: "0.0.0.0" }, (err, address) => {
     persistent_data: Boolean(process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH),
     target_url_configured: Boolean(readEnvValue("TARGET_API_URL")),
     target_key_configured: Boolean(readEnvValue("TARGET_API_KEY")),
-    model_configured: Boolean(process.env.MODEL_NAME")),
+    model_configured: Boolean(readEnvValue("MODEL_NAME")),
     gateway_key_configured: Boolean(readEnvValue("GATEWAY_API_KEY")),
     data_dir_ready: fs.existsSync(DATA_DIR)
   }));
