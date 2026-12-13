@@ -100,30 +100,83 @@ function deleteBookById(bookId) {
 }
 
 // ========================
-// 智能章节切分
+// 过滤旧版 .doc (OLE2/WPS) 头尾二进制垃圾块 + 智能章节切分
 // ========================
-function splitTextIntoChapters(rawText, fallbackTitle = "正文") {
-  const normalized = String(rawText || "")
+function cleanBinaryDocNoise(rawText) {
+  let text = String(rawText || "")
     .replace(/^\uFEFF/, "")
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n")
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
-    .trim();
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "");
 
+  // 如果包含 WordDocument / Root Entry 等 OLE2 复合文档头，直接截取到第一个中文有效段落开头
+  const oleMatch = text.match(/WordDocument|Root Entry/);
+  if (oleMatch) {
+    const afterOle = text.slice(oleMatch.index);
+    const firstChineseRun = afterOle.search(/(?:书名|作者|文案|简介|序章|楔子|第[一二三四五六七八九十0-9]+[章节]|[\u4e00-\u9fa5]{3,})/);
+    if (firstChineseRun >= 0) {
+      text = afterOle.slice(firstChineseRun);
+    }
+  }
+
+  // 如果尾部包含 SummaryInformation / WpsCustomData 等 OLE2 属性表，从【完】或属性表前截断
+  const tailMarkers = ["SummaryInformation", "DocumentSummaryInformation", "WpsCustomData", "Times New Roman"];
+  for (const marker of tailMarkers) {
+    const idx = text.indexOf(marker);
+    if (idx > 200) {
+      text = text.slice(0, idx);
+    }
+  }
+
+  // 逐行过滤掉非中文/非英文的字体映射表垃圾行（例如连续的拉丁扩展、藏文、韩文音节表）
+  const cleanLines = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      cleanLines.push("");
+      continue;
+    }
+    let validCount = 0;
+    let weirdCount = 0;
+    for (let i = 0; i < trimmed.length; i++) {
+      const code = trimmed.charCodeAt(i);
+      if (
+        (code >= 0x4E00 && code <= 0x9FA5) ||
+        (code >= 32 && code <= 126) ||
+        (code >= 0x3000 && code <= 0x303F) ||
+        (code >= 0xFF00 && code <= 0xFFEF) ||
+        (code >= 0x2000 && code <= 0x206F)
+      ) {
+        validCount++;
+      } else {
+        weirdCount++;
+      }
+    }
+    if (weirdCount > 8 && weirdCount > validCount * 0.4) {
+      continue;
+    }
+    cleanLines.push(line);
+  }
+
+  return cleanLines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim();
+}
+
+function splitTextIntoChapters(rawText, fallbackTitle = "正文") {
+  const normalized = cleanBinaryDocNoise(rawText);
   if (!normalized) return [];
 
   const lines = normalized.split("\n");
-  const headingRegex = /^\s*(?:第[零一二三四五六七八九十百千万0-9]+[章节回卷篇集部幕]|Chapter\s+\d+|CHAPTER\s+\d+|Part\s+\d+|楔子|序章|序言|引子|尾声|番外|后记|[0-9]{1,3}[\.、\s]\s*\S+|【[^】]{1,40}】|#{1,3}\s+\S+)(?:.{0,50})$/i;
+  const headingRegex = /^\s*(?:第[零一二三四五六七八九十百千万0-9]+[章节回卷篇集部幕]|Chapter\s+\d+|CHAPTER\s+\d+|Part\s+\d+|楔子|序章|序言|引子|尾声|番外|后记|[0-9]{1,3}[\.、\s]\s*\S+|#{1,3}\s+\S+)(?:.{0,50})$/i;
 
   const chapters = [];
-  let currentTitle = "序章 / 开篇";
+  let currentTitle = "文案与开篇";
   let currentLines = [];
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (trimmed.length > 0 && trimmed.length <= 65 && headingRegex.test(trimmed)) {
       const contentSoFar = currentLines.join("\n").trim();
-      if (contentSoFar.length >= 80 || chapters.length > 0) {
+      if (contentSoFar.length >= 60 || chapters.length > 0) {
         if (contentSoFar.length > 0) {
           chapters.push({
             title: currentTitle,
@@ -144,7 +197,7 @@ function splitTextIntoChapters(rawText, fallbackTitle = "正文") {
   const tail = currentLines.join("\n").trim();
   if (tail.length > 0) {
     chapters.push({
-      title: chapters.length === 0 && currentTitle === "序章 / 开篇" ? fallbackTitle : currentTitle,
+      title: chapters.length === 0 && currentTitle === "文案与开篇" ? fallbackTitle : currentTitle,
       content: tail
     });
   }
@@ -202,6 +255,34 @@ function splitTextIntoChapters(rawText, fallbackTitle = "正文") {
     user_notes: [],
     analysis: null
   }));
+}
+
+// 一键为已导入的 .doc 书籍执行就地除杂清洗
+function sanitizeExistingBookInPlace(bookId) {
+  const book = loadBook(bookId);
+  if (!book) return null;
+  const cleanedChapters = [];
+  for (const ch of book.chapters || []) {
+    const cleanContent = cleanBinaryDocNoise(ch.content);
+    if (!cleanContent || cleanContent.length < 5) continue;
+    // 如果这一节只剩【完】且不到20个字，合并进上一章末尾
+    if (ch.title === "【完】" && cleanContent.length < 30 && cleanedChapters.length > 0) {
+      const prev = cleanedChapters[cleanedChapters.length - 1];
+      prev.content = prev.content + "\n\n【完】";
+      prev.char_count = prev.content.length;
+      continue;
+    }
+    cleanedChapters.push({
+      ...ch,
+      index: cleanedChapters.length,
+      content: cleanContent,
+      char_count: cleanContent.length,
+      fingerprint: sha256Hex(`${cleanedChapters.length}::${ch.title}::${cleanContent}`)
+    });
+  }
+  book.chapters = cleanedChapters;
+  saveBook(book);
+  return book;
 }
 
 // ========================
@@ -1013,6 +1094,18 @@ function registerBookForgeRoutes(app) {
       return reply.send({ ok: true, book_title: book.title, chapter_index: idx, ...res });
     }
 
+    if (action === "clean_book") {
+      const bookId = req.query?.book_id || loadIndex().books[0]?.id;
+      const cleaned = sanitizeExistingBookInPlace(bookId);
+      if (!cleaned) return reply.code(404).send({ ok: false, error: "未找到该书" });
+      return reply.send({
+        ok: true,
+        book_id: cleaned.id,
+        total_chapters: cleaned.chapters.length,
+        first_chapter_preview: cleaned.chapters[0]?.content?.slice(0, 400) || ""
+      });
+    }
+
     if (action === "search") {
       const bookId = req.query?.book_id || loadIndex().books[0]?.id;
       const q = String(req.query?.q || "").trim();
@@ -1033,7 +1126,7 @@ function registerBookForgeRoutes(app) {
       return reply.send({ ok: true, book_title: book.title, query: q, matches });
     }
 
-    return reply.send({ ok: true, actions: ["status", "read_chapter", "analyze", "search"] });
+    return reply.send({ ok: true, actions: ["status", "read_chapter", "analyze", "clean_book", "search"] });
   });
 }
 
@@ -1133,7 +1226,7 @@ function renderBookForgeHtml() {
     '    <div class="header">',
     '      <div class="brand">',
     '        <h1>📖 COVE BOOK FORGE</h1>',
-    '        <p>北离与南心的共读书炉 · EPUB / PDF / TXT 智能拆章（全编码自动评分 + 手动切换编码）</p>',
+    '        <p>北离与南心的共读书炉 · EPUB / PDF / TXT / DOC 智能拆章（全编码自动评分 + 手动切换编码）</p>',
     '      </div>',
     '      <div style="display:flex;gap:8px;">',
     '        <button class="btn btn-soft" onclick="toggleImportPanel()">➕ 导入新书</button>',
@@ -1142,14 +1235,14 @@ function renderBookForgeHtml() {
     '    </div>',
     '    <div class="card" id="importCard" style="display:none;">',
     '      <div class="card-title">',
-    '        <span>📥 导入书籍 / 讲义 / 小说文档 (EPUB / PDF / TXT / MD)</span>',
+    '        <span>📥 导入书籍 / 讲义 / 小说文档 (EPUB / PDF / TXT / DOC / MD)</span>',
     '        <button class="btn btn-soft" style="padding:4px 10px;font-size:12px;" onclick="toggleImportPanel()">收起</button>',
     '      </div>',
     '      <div class="upload-zone" onclick="document.getElementById(\'fileInput\').click()">',
     '        <div style="font-size:24px;">📚</div>',
-    '        <strong>点击从手机选择 EPUB / PDF / TXT 文件</strong>',
-    '        <p>内置 UTF-8 / GB18030 / UTF-16LE / UTF-16BE / Big5 常用字评分器，也可在下方手动点选编码实时预览</p>',
-    '        <input type="file" id="fileInput" accept=".txt,.md,.epub,.pdf" style="display:none" onchange="handleFileSelect(event)">',
+    '        <strong>点击从手机选择 EPUB / PDF / TXT / DOC 文件</strong>',
+    '        <p>内置 UTF-8 / GB18030 / UTF-16LE / UTF-16BE / Big5 常用字评分器与 .doc 二进制头尾自动净化</p>',
+    '        <input type="file" id="fileInput" accept=".txt,.md,.epub,.pdf,.doc" style="display:none" onchange="handleFileSelect(event)">',
     '      </div>',
     '      <div class="encoding-bar" id="encodingBar" style="display:none;">',
     '        <span>🔤 若预览框有乱码可点此切换编码：</span>',
