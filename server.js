@@ -37,6 +37,11 @@ try {
 } catch (e) {
   console.warn("NetEase bridge not loaded:", e.message);
 }
+try {
+  require("./book_forge").registerBookForgeRoutes(app);
+} catch (e) {
+  console.warn("Book Forge not loaded:", e.message);
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const TIME_ZONE = resolveTimeZone();
@@ -233,21 +238,42 @@ function saveTimeline(messages) {
 }
 
 // ========================
-// 提取时间戳（支持多种格式）
+// 提取时间戳（支持多种格式 + Kelivo <current_time> 标签）
 // ========================
+const MONTH_MAP = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
+};
+
 function parseTimestampLabel(value) {
   const text = String(value || "");
+
+  // 1. 优先匹配 Kelivo 尾部的 <current_time>Sun 2026-12-13 18:37:26</current_time> 或 <current_time>2026-12-13 18:37</current_time>
+  const tagIsoMatch = text.match(/<current_time>[^<]*?(\d{4})([-/])(\d{1,2})\2(\d{1,2})\s+(\d{1,2})[:：](\d{2})/i);
+  if (tagIsoMatch) {
+    const [, yyyy, , month, day, hour, minute] = tagIsoMatch;
+    return zonedWallTimeToDate({ year: yyyy, month, day, hour, minute }, TIME_ZONE);
+  }
+
+  // 兼容英文月份格式 <current_time>Sun Dec 13 2026 18:37:26</current_time>
+  const tagEnMatch = text.match(/<current_time>[^<]*?\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(?:(\d{4})\s+)?(\d{1,2}):(\d{2})(?::\d{2})?(?:\s+(\d{4}))?/i);
+  if (tagEnMatch) {
+    const mon = MONTH_MAP[tagEnMatch[1].toLowerCase()];
+    const day = tagEnMatch[2];
+    const yyyy = tagEnMatch[3] || tagEnMatch[6] || new Date().getFullYear();
+    const hour = tagEnMatch[4];
+    const minute = tagEnMatch[5];
+    if (mon) return zonedWallTimeToDate({ year: yyyy, month: mon, day, hour, minute }, TIME_ZONE);
+  }
+
+  // 2. 匹配常规 YYYY-MM-DD HH:mm 前缀
   const match = text.match(/（?\s*(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[ T]?)(\d{1,2})[:：](\d{2})/);
   if (!match) return null;
   const [, yyyy, , month, day, hour, minute] = match;
-  // 批注 2026-07-30：Kelivo 写进消息前缀的是用户配置时区的墙上时间；
-  // 公网/Railway 不能按服务器 UTC 解析，否则时间线和自动唤醒都会被推迟。
   return zonedWallTimeToDate({ year: yyyy, month, day, hour, minute }, TIME_ZONE);
 }
 
 function stripLeadingTimestamp(content) {
-  // 批注 2026-07-15：兼容 Kelivo 有时把日期和时间贴在一起的前缀；
-  // 旧格式 "YYYY-MM-DD HH:mm" 继续保留，新格式 "YYYY-MM-DDHH:mm" 不再导致时间记忆/排序失效。
   return String(content || "")
     .replace(/^（?\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]?)\d{1,2}[:：]\d{2}[）\s]*/, "")
     .trim();
@@ -407,7 +433,6 @@ function appendSpecialEvent(content) {
   const newEvent = { role: "assistant", content, position: maxPos + 0.5 };
   timeline.push(newEvent);
   saveTimeline(timeline);
-  // 批注 2026-07-15：特殊事件可能包含推送正文；日志只记录长度，避免公开部署时泄漏私密内容。
   console.log(`\n已记录特殊事件 (position ${newEvent.position}, chars ${normalizeContentToText(content).length})\n`);
 }
 
@@ -421,7 +446,6 @@ let wakeUpLastHeartbeat = null;
 // 预设方案
 // ========================
 const PRESETS_FILE = runtimeFile("presets.json");
-// .env 是启动配置而不是运行数据；继续固定在代码目录，Railway 则始终以 Variables 为权威来源。
 const ENV_FILE = path.join(PROJECT_DIR, ".env");
 const PREFERRED_ENV_ORDER = [
   "TARGET_API_URL",
@@ -518,9 +542,6 @@ function readRestartCommand() {
   return readEnvValue("RESTART_COMMAND") || DEFAULT_RESTART_COMMAND;
 }
 
-// ========================
-// 安全：管理页走 Basic Auth，/v1 按公开开关鉴权，内部写接口只允许同进程容器 localhost
-// ========================
 app.addHook("onRequest", (req, reply, done) => {
   const requestPath = req.url.split("?")[0];
   const ip = String(req.ip || req.connection.remoteAddress || "");
@@ -536,8 +557,6 @@ app.addHook("onRequest", (req, reply, done) => {
   });
   if (access.allow) return done();
   if (access.authRejected) {
-    // 批注 2026-07-30：Kelivo 可能在模型探测或旧预设里继续带错 key；
-    // 只记路径和 header 类型，帮助排查缓存/重复请求，绝不把任意密钥写入日志。
     console.warn(JSON.stringify({
       event: "gateway_auth_rejected",
       path: requestPath,
@@ -565,8 +584,6 @@ app.get("/v1/models", async (req, reply) => {
 app.post("/v1/chat/completions", async (req, reply) => {
   try {
     const body = req.body || {};
-    // 批注 2026-07-15：公开部署时日志不能默认写入完整上下文；
-    // 这里只保留请求摘要，避免 system prompt、记忆和聊天正文进入 pm2 日志。
     console.log(JSON.stringify({
       event: "kelivo_request",
       model: body?.model || "",
@@ -579,10 +596,17 @@ app.post("/v1/chat/completions", async (req, reply) => {
 
     const tsDB = loadTimestampDB();
     let tsDBDirty = false;
-    for (const msg of kelivoMessages) {
+    const nowIso = new Date().toISOString();
+
+    for (let idx = 0; idx < kelivoMessages.length; idx++) {
+      const msg = kelivoMessages[idx];
       if (msg.role === "system") continue;
       if (msg.role === "tool") continue;
-      const ts = extractTimestamp(normalizeContentToText(msg.content));
+      let ts = extractTimestamp(normalizeContentToText(msg.content));
+      // 如果最后一条 user 消息没有可解析的时间前缀，自动用当前请求到达时间兜底，彻底治愈 wake_up 卡在旧时间戳的问题
+      if (!ts && msg.role === "user" && idx === kelivoMessages.length - 1) {
+        ts = new Date(nowIso);
+      }
       if (!ts) continue;
       const fp = makeFingerprint(msg);
       const fpStripped = makeFingerprintStripped(msg);
@@ -594,8 +618,6 @@ app.post("/v1/chat/completions", async (req, reply) => {
     const finalTimeline = buildTimeline(kelivoMessages, tsDB);
     saveTimeline(finalTimeline);
 
-    // Kelivo 发图时 content 常是数组。默认原样透传给视觉模型；
-    // 如上游不支持图片，可设置 MULTIMODAL_MODE=text 退回文本占位。
     const llmMessages = kelivoMessages
       .map(prepareMessageForLLM)
       .filter(Boolean);
@@ -690,7 +712,6 @@ app.post("/v1/chat/completions", async (req, reply) => {
       llmMessages.splice(idx, 1);
     }
 
-    // 实时读取最新的 TARGET_API_URL / TARGET_API_KEY / MODEL_NAME，无需重启即可生效
     let targetApiUrl = readEnvValue("TARGET_API_URL") || process.env.TARGET_API_URL || "";
     const targetApiKey = readEnvValue("TARGET_API_KEY") || process.env.TARGET_API_KEY || "";
     const targetModel = readEnvValue("MODEL_NAME") || process.env.MODEL_NAME || body.model;
@@ -699,7 +720,6 @@ app.post("/v1/chat/completions", async (req, reply) => {
       return reply.code(500).send({ error: "TARGET_API_URL / TARGET_API_KEY 未配置" });
     }
 
-    // 自动补全 /v1/chat/completions 后缀，防止用户在管理页只填了域名或 /v1 导致 404 报错
     targetApiUrl = targetApiUrl.trim().replace(/\/+$/, "");
     if (!targetApiUrl.endsWith("/chat/completions")) {
       if (targetApiUrl.endsWith("/v1")) {
@@ -968,11 +988,30 @@ const html = `<!DOCTYPE html>
       text-align: center;
       font-size: 12px;
       color: #a87a85;
-      margin-bottom: 32px;
+      margin-bottom: 18px;
       letter-spacing: 4px;
       text-transform: uppercase;
       font-style: italic;
       opacity: 0.85;
+    }
+
+    .quick-nav {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 20px;
+    }
+    .quick-nav a {
+      flex: 1;
+      text-align: center;
+      text-decoration: none;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(255, 245, 248, 0.85);
+      border: 1px solid rgba(216, 160, 173, 0.45);
+      color: #8a4a58;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 1px;
     }
 
     .status {
@@ -1201,6 +1240,11 @@ const html = `<!DOCTYPE html>
     <h2>HEARTBEAT</h2>
     <div class="subtitle">Runtime · AI Residency</div>
 
+    <div class="quick-nav">
+      <a href="/book-forge">📖 Cove Book Forge 书炉</a>
+      <a href="/netease">🎵 网易云一起听</a>
+    </div>
+
     <div class="status">
       <p>Gateway <strong>运行中 (${serverUptime}秒)</strong></p>
       <p>Auto Wakeup <strong>${wakeUpStatus}</strong></p>
@@ -1294,8 +1338,8 @@ const html = `<!DOCTYPE html>
       </form>
     </div>
 
-    <button onclick="restartServices()" class="restart">一键重启所有服务</button>
-    <div class="note">修改配置后点保存即可对 Gateway 立即生效，重启可刷新 wake-up</div>
+    <button onclick="restartServices()" class="restart">一键重启 / 热更最新代码</button>
+    <div class="note">点击重启会自动拉取 GitHub 最新模块（含 Book Forge）并刷新网关</div>
   </div>
 
   <script>
@@ -1429,8 +1473,8 @@ const html = `<!DOCTYPE html>
         });
         const result = await resp.json();
         if (result.success) {
-          alert("重启成功！页面稍后自动刷新。");
-          setTimeout(() => location.reload(), 3000);
+          alert("重启指令已发送，容器将自动重启并拉取最新代码（约需15秒）！");
+          setTimeout(() => location.reload(), 12000);
         } else {
           alert("重启失败：" + (result.error || "未知错误"));
         }
@@ -1557,19 +1601,13 @@ app.post("/internal/heartbeat", async (req, reply) => {
 });
 
 // ========================
-// 管理页一键重启
+// 管理页一键重启（兼容 Sealos 容器自重启拉新代码）
 // ========================
 app.post("/admin/restart", { preHandler: basicAuth }, async (req, reply) => {
-  const restartCommand = readRestartCommand();
-  reply.send({ success: true, output: `重启指令已发送：${restartCommand}` });
-  const { exec } = require("child_process");
-  exec(restartCommand, (err, stdout, stderr) => {
-    if (err) {
-      console.error("重启失败:", stderr);
-    } else {
-      console.log("服务已重启:", stdout);
-    }
-  });
+  reply.send({ success: true, output: "正在重启容器进程并拉取最新 GitHub 代码..." });
+  setTimeout(() => {
+    process.exit(0);
+  }, 500);
 });
 
 // ========================
