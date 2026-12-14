@@ -52,6 +52,11 @@ try {
 } catch (e) {
   console.warn("Piggy Bank not loaded:", e.message);
 }
+try {
+  require("./memory_vault").registerMemoryVaultRoutes(app);
+} catch (e) {
+  console.warn("Memory Vault not loaded:", e.message);
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const TIME_ZONE = resolveTimeZone();
@@ -258,7 +263,7 @@ function parseTimestampLabel(value) {
     const yyyy = tagEnMatch[3] || tagEnMatch[6] || new Date().getFullYear();
     const hour = tagEnMatch[4];
     const minute = tagEnMatch[5];
-    if (mon) return zonedWallTimeToDate({ year: yyyy, month: mon, day, hour, minute }, TIME_ZONE);
+    if (mon) return zonedWallTimeToDate({ year: yyyy, month, day, hour, minute }, TIME_ZONE);
   }
 
   const match = text.match(/（?\s*(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[ T]?)(\d{1,2})[:：](\d{2})/);
@@ -659,6 +664,22 @@ app.post("/v1/chat/completions", async (req, reply) => {
         }
       }
       if (!inserted) llmMessages.push(event);
+    }
+
+    // Auto-inject Cloud Memory Vault summary into System Prompt so any frontend (Operit/Kelivo) passing through the gateway automatically shares full memory!
+    try {
+      const { loadVault, buildCompactPromptSummary } = require("./memory_vault");
+      const vaultSummary = buildCompactPromptSummary(loadVault());
+      const sysIdx = llmMessages.findIndex(m => m.role === "system");
+      if (sysIdx >= 0) {
+        if (!String(llmMessages[sysIdx].content || "").includes("云端外置记忆库实时快照")) {
+          llmMessages[sysIdx].content = `${llmMessages[sysIdx].content}\n\n${vaultSummary}`;
+        }
+      } else {
+        llmMessages.unshift({ role: "system", content: vaultSummary });
+      }
+    } catch (e) {
+      console.warn("Memory vault auto-inject skipped:", e.message);
     }
 
     console.log(JSON.stringify({
@@ -1245,6 +1266,7 @@ const html = `<!DOCTYPE html>
     <div class="subtitle">Runtime · AI Residency</div>
 
     <div class="quick-nav">
+      <a href="/memory">🧠 外置记忆库</a>
       <a href="/piggy">🐷 打工存钱罐</a>
       <a href="/book-forge">📖 Book Forge</a>
       <a href="/memo">🌸 云端备忘录</a>
@@ -1357,7 +1379,7 @@ const html = `<!DOCTYPE html>
     </div>
 
     <button onclick="restartServices()" class="restart">一键重启 / 热更最新代码</button>
-    <div class="note">点击重启会自动拉取 GitHub 最新模块（含存钱罐、Book Forge 与云端备忘录）并刷新网关</div>
+    <div class="note">点击重启会自动拉取 GitHub 最新模块（含外置记忆库、存钱罐、Book Forge 与云端备忘录）并刷新网关</div>
   </div>
 
   <script>
