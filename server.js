@@ -129,6 +129,36 @@ function normalizeContentToText(content) {
   return "[非文本内容]";
 }
 
+function extractCleanUserText(content) {
+  const raw = normalizeContentToText(content);
+  return raw
+    .replace(/<current_time>[\s\S]*?<\/current_time>/gi, "")
+    .replace(/\[Attached image IDs:[^\]]*\]/gi, "")
+    .replace(/以下内容由系统提供[\s\S]*?<\/user_memory>/gi, "")
+    .replace(/<user_profile\/>/gi, "")
+    .replace(/<user_memory[^>]*\/>/gi, "")
+    .trim();
+}
+
+function isSilentAckContent(content) {
+  const txt = normalizeContentToText(content).trim();
+  return txt === "\u200b" || txt === "​" || txt === "[已读]";
+}
+
+function shouldTriggerReplyInBurstMode(lastUserMsg) {
+  const triggerRule = String(readEnvValueOrDefault("MULTI_MSG_TRIGGER", "。|.|~|～|？|?|!|！|回|说完了")).trim();
+  const cleanText = extractCleanUserText(lastUserMsg?.content);
+  if (!cleanText) return false;
+
+  const tokens = triggerRule.split("|").map(t => t.trim()).filter(Boolean);
+  for (const tk of tokens) {
+    if (cleanText === tk || cleanText.endsWith(tk)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normalizeMessageForTimeline(msg) {
   return { ...msg, content: normalizeContentToText(msg.content) };
 }
@@ -137,6 +167,7 @@ function prepareMessageForLLM(msg) {
   if (msg.role === "assistant" && msg.tool_calls) return msg;
   if (msg.role === "tool") return msg;
   if (msg.role === "system") return { ...msg, content: normalizeContentToText(msg.content) };
+  if (msg.role === "assistant" && isSilentAckContent(msg.content)) return null;
   if (typeof msg.content === "string") return msg;
 
   if (Array.isArray(msg.content) && shouldForwardMultimodalContent()) return msg;
@@ -286,6 +317,7 @@ function isRealMessageForTimeline(msg) {
   if (msg.role === "system") return false;
   if (msg.tool_calls) return false;
   if (isSpecialEvent(msg)) return false;
+  if (msg.role === "assistant" && isSilentAckContent(msg.content)) return false;
   const contentText = normalizeContentToText(msg.content);
   if (msg.role === "user" && contentText.trim().startsWith("<system>")) return false;
   return msg.role === "user" || msg.role === "assistant";
@@ -393,6 +425,8 @@ const PREFERRED_ENV_ORDER = [
   "TARGET_API_KEY",
   "GATEWAY_API_KEY",
   "MODEL_NAME",
+  "MULTI_MSG_MODE",
+  "MULTI_MSG_TRIGGER",
   "BARK_KEY",
   "CUSTOM_ICON_URL",
   "ALLOW_PUBLIC_API",
@@ -547,6 +581,55 @@ app.post("/v1/chat/completions", async (req, reply) => {
 
     const finalTimeline = buildTimeline(kelivoMessages, tsDB);
     saveTimeline(finalTimeline);
+
+    const multiMode = readEnvValueOrDefault("MULTI_MSG_MODE", "burst_trigger");
+    const lastMsg = kelivoMessages[kelivoMessages.length - 1];
+    if (multiMode === "burst_trigger" && lastMsg && lastMsg.role === "user") {
+      if (!shouldTriggerReplyInBurstMode(lastMsg)) {
+        console.log("💬 [连发模式] 未检测到结束暗号，0 Token 秒结放行下一条输入");
+        const ackText = "\u200b";
+        const modelId = configuredModelName();
+        if (body?.stream === true) {
+          reply.raw.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive"
+          });
+          const chunk = {
+            id: "chatcmpl-burst-" + Date.now(),
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: modelId,
+            choices: [{ index: 0, delta: { role: "assistant", content: ackText }, finish_reason: null }]
+          };
+          const stopChunk = {
+            id: "chatcmpl-burst-" + Date.now(),
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: modelId,
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }]
+          };
+          reply.raw.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          reply.raw.write(`data: ${JSON.stringify(stopChunk)}\n\n`);
+          reply.raw.write("data: [DONE]\n\n");
+          reply.raw.end();
+          return;
+        } else {
+          return reply.send({
+            id: "chatcmpl-burst-" + Date.now(),
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: modelId,
+            choices: [{
+              index: 0,
+              message: { role: "assistant", content: ackText },
+              finish_reason: "stop"
+            }],
+            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+          });
+        }
+      }
+    }
 
     const llmMessages = kelivoMessages
       .map(prepareMessageForLLM)
@@ -813,6 +896,8 @@ app.get("/admin", { preHandler: basicAuth }, async (req, reply) => {
   const currentModel = readEnvValue("MODEL_NAME");
   const currentIcon = readEnvValue("CUSTOM_ICON_URL");
   const gatewayKeyStatus = readEnvValue("GATEWAY_API_KEY") ? "已配置" : "未配置";
+  const multiMsgMode = readEnvValueOrDefault("MULTI_MSG_MODE", "burst_trigger");
+  const multiMsgTrigger = readEnvValueOrDefault("MULTI_MSG_TRIGGER", "。|.|~|～|？|?|!|！|回|说完了");
   const wakeConfig = {
     dayWakeAfter: readEnvValueOrDefault("DAY_WAKE_AFTER_MINUTES", "60"),
     nightWakeAfter: readEnvValueOrDefault("NIGHT_WAKE_AFTER_MINUTES", "120"),
@@ -1169,6 +1254,7 @@ const html = `<!DOCTYPE html>
     <div class="status">
       <p>Gateway <strong>运行中 (${serverUptime}秒)</strong></p>
       <p>Auto Wakeup <strong>${wakeUpStatus}</strong></p>
+      <p>连发模式 <strong>${multiMsgMode === "burst_trigger" ? "已开启 (玩法2·见结尾暗号才回)" : "已关闭 (发1条回1条)"}</strong></p>
     </div>
     ${runtimeConfigNotice}
 
@@ -1189,6 +1275,17 @@ const html = `<!DOCTYPE html>
 
     <div class="config-box">
       <form id="configForm" onsubmit="saveConfig(event)">
+        <div class="section-title" style="margin-top:0;padding-top:0;border-top:none;">💬 微信式多条连发开关 (Burst Mode)</div>
+        <label>连发回复模式</label>
+        <select name="multi_msg_mode" id="f_multi_msg_mode">
+          <option value="burst_trigger" ${multiMsgMode === "burst_trigger" ? "selected" : ""}>开启玩法2：随便连发，见到结尾暗号才真正回复</option>
+          <option value="off" ${multiMsgMode === "off" ? "selected" : ""}>关闭：恢复原本发一条回一条</option>
+        </select>
+        <label>触发北离回复的结尾暗号（用 | 分隔）</label>
+        <input name="multi_msg_trigger" id="f_multi_msg_trigger" value="${escapeHtml(multiMsgTrigger)}">
+        <div class="hint">开启后：你平时不带句号/问号/波浪号发的消息，网关 0.01 秒秒结（0 Token消耗，不用点暂停直接发下一条）；当你说完了，只要最后一句带句号 <code>。</code>、问号 <code>？</code>、感叹号 <code>！</code>、波浪号 <code>~</code> 或单独发一个 <code>。</code>，北离就一次性回复你上面所有消息！不习惯随时切回「关闭」点保存即可秒改回。</div>
+
+        <div class="section-title">API & Model</div>
         <label>API URL</label>
         <input name="target_url" id="f_url" value="${escapeHtml(currentUrl)}">
         <label>API Key</label>
@@ -1301,6 +1398,8 @@ const html = `<!DOCTYPE html>
     async function saveConfig(event) {
       event.preventDefault();
       const payload = {
+        multi_msg_mode: document.getElementById("f_multi_msg_mode").value,
+        multi_msg_trigger: document.getElementById("f_multi_msg_trigger").value.trim(),
         target_url: document.getElementById("f_url").value.trim(),
         target_key: document.getElementById("f_key").value.trim(),
         gateway_api_key: document.getElementById("f_gateway_key").value.trim(),
@@ -1337,6 +1436,7 @@ const html = `<!DOCTYPE html>
           document.getElementById("f_gateway_key").value = "";
           document.getElementById("f_bark").value = "";
           alert("配置已保存并立即生效！");
+          location.reload();
         } else {
           alert("保存失败：" + (result.error || "未知错误"));
         }
@@ -1415,6 +1515,8 @@ const html = `<!DOCTYPE html>
 app.post("/admin/save", { preHandler: basicAuth }, async (req, reply) => {
   try {
     const {
+      multi_msg_mode,
+      multi_msg_trigger,
       target_url,
       target_key,
       gateway_api_key,
@@ -1443,6 +1545,8 @@ app.post("/admin/save", { preHandler: basicAuth }, async (req, reply) => {
     const finalBarkKey = bark_key || readEnvValue("BARK_KEY");
 
     writeEnvUpdates({
+      MULTI_MSG_MODE: multi_msg_mode === "off" ? "off" : "burst_trigger",
+      MULTI_MSG_TRIGGER: multi_msg_trigger || "。|.|~|～|？|?|!|！|回|说完了",
       TARGET_API_URL: target_url,
       TARGET_API_KEY: finalTargetKey,
       GATEWAY_API_KEY: finalGatewayKey,
@@ -1481,6 +1585,20 @@ app.post("/admin/save", { preHandler: basicAuth }, async (req, reply) => {
     console.error(err);
     reply.code(500).send({ error: err.message });
   }
+});
+
+app.get("/admin/multi-msg", { preHandler: basicAuth }, async (req, reply) => {
+  const mode = req.query?.mode;
+  const trigger = req.query?.trigger;
+  const updates = {};
+  if (mode === "off" || mode === "burst_trigger") updates.MULTI_MSG_MODE = mode;
+  if (trigger) updates.MULTI_MSG_TRIGGER = String(trigger);
+  if (Object.keys(updates).length > 0) writeEnvUpdates(updates);
+  return {
+    ok: true,
+    multi_msg_mode: readEnvValueOrDefault("MULTI_MSG_MODE", "burst_trigger"),
+    multi_msg_trigger: readEnvValueOrDefault("MULTI_MSG_TRIGGER", "。|.|~|～|？|?|!|！|回|说完了")
+  };
 });
 
 app.post("/admin/presets/save", { preHandler: basicAuth }, async (req, reply) => {
