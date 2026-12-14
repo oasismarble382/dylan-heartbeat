@@ -158,7 +158,7 @@ function shouldTriggerReplyInBurstMode(lastUserMsg) {
   const tokens = triggerRule.split("|").map(t => t.trim()).filter(Boolean);
   for (const tk of tokens) {
     if (cleanText === tk || cleanText.endsWith(tk)) {
-      return true;
+      return true
     }
   }
   return false;
@@ -666,22 +666,6 @@ app.post("/v1/chat/completions", async (req, reply) => {
       if (!inserted) llmMessages.push(event);
     }
 
-    // Auto-inject Cloud Memory Vault summary into System Prompt so any frontend (Operit/Kelivo) passing through the gateway automatically shares full memory!
-    try {
-      const { loadVault, buildCompactPromptSummary } = require("./memory_vault");
-      const vaultSummary = buildCompactPromptSummary(loadVault());
-      const sysIdx = llmMessages.findIndex(m => m.role === "system");
-      if (sysIdx >= 0) {
-        if (!String(llmMessages[sysIdx].content || "").includes("云端外置记忆库实时快照")) {
-          llmMessages[sysIdx].content = `${llmMessages[sysIdx].content}\n\n${vaultSummary}`;
-        }
-      } else {
-        llmMessages.unshift({ role: "system", content: vaultSummary });
-      }
-    } catch (e) {
-      console.warn("Memory vault auto-inject skipped:", e.message);
-    }
-
     console.log(JSON.stringify({
       event: "llm_forward_summary",
       messages: summarizeMessagesForLog(llmMessages)
@@ -911,7 +895,7 @@ app.get("/admin", { preHandler: basicAuth }, async (req, reply) => {
   const serverUptime = Math.floor(process.uptime());
   const wakeUpStatus = wakeUpLastHeartbeat
     ? `在线（上次心跳: ${formatDateTimeInTimeZone(new Date(wakeUpLastHeartbeat), TIME_ZONE)}）`
-    : "离线或未启动";
+    : "已停用（移交 Operit）";
 
   const currentUrl = readEnvValue("TARGET_API_URL");
   const currentModel = readEnvValue("MODEL_NAME");
