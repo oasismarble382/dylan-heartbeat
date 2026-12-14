@@ -23,11 +23,14 @@ function decideRequestAccess({
 }) {
   const requestPath = String(path || "").split("?")[0];
   if (
+    requestPath === "/" ||
     requestPath.startsWith("/admin") ||
     requestPath.startsWith("/netease") ||
     requestPath.startsWith("/book-forge") ||
     requestPath.startsWith("/memo") ||
     requestPath.startsWith("/piggy") ||
+    requestPath.startsWith("/memory") ||
+    requestPath.startsWith("/mcp") ||
     requestPath === "/healthz" ||
     requestPath === "/test-bark"
   ) {
