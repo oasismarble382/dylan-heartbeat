@@ -1,35 +1,61 @@
-// WeCom (企业微信) Two-Way Bridge for Beili & Nanxin
-// Runs natively inside Sealos Gateway (Node.js + Fastify, zero extra deps)
-// Config & history persisted in /app/data/wecom_config.json & /app/data/wecom_history.json
+// WeCom (企业微信) Smart AI Bot WebSocket Long-Connection + Legacy Callback Bridge
+// No domain ICP filing, no callback URL, no trusted IP whitelist required!
+// Connects directly via wss://openws.work.weixin.qq.com using Bot ID & Secret.
 
 const crypto = require("crypto");
 const fs = require("fs-extra");
 const path = require("path");
+const WebSocket = require("ws");
 const { PROJECT_DIR, runtimeFile, writeJsonAtomicSync } = require("./runtime_paths");
 const { loadVault, buildCompactPromptSummary } = require("./memory_vault");
 
 const CONFIG_FILE = runtimeFile("wecom_config.json");
 const HISTORY_FILE = runtimeFile("wecom_history.json");
 const API_TOKEN = "nanxin0319";
+const WSS_URL = "wss://openws.work.weixin.qq.com";
 
 const DEFAULT_CONFIG = {
+  // Smart AI Bot (长连接 API 模式 — 首选！无需域名与IP白名单)
+  bot_id: "",
+  bot_secret: "",
+  ws_enabled: true,
+  // Legacy Self-built App (备用)
   corp_id: "",
   agent_id: "",
   secret: "",
   callback_token: "",
   encoding_aes_key: "",
+  // User & Chat state
   default_to_user: "",
+  bound_chat_id: "",
   api_url: "",
   api_key: "",
   model: "",
-  checkin_enabled: false,
+  checkin_enabled: true,
   checkin_daily_max: 4,
   checkin_start_hour: 9,
   checkin_end_hour: 23,
   split_bubbles: true
 };
 
-let tokenCache = { token: "", expiresAt: 0 };
+let wsClient = null;
+let wsState = {
+  connected: false,
+  authenticated: false,
+  auth_failed: false,
+  last_error: "",
+  connected_at: 0,
+  last_ping_at: 0,
+  last_pong_at: 0,
+  last_msg_at: 0,
+  hb_sent: 0,
+  hb_acked: 0,
+  reconnect_attempts: 0
+};
+let hbTimer = null;
+let reconnectTimer = null;
+let wsStopping = false;
+
 const seenMsgIds = new Map();
 const recentLogs = [];
 let checkinState = { date: "", count: 0, lastUserMsgAt: 0, lastBotMsgAt: 0 };
@@ -42,14 +68,12 @@ function addLog(level, msg, extra) {
     extra: extra || undefined
   };
   recentLogs.push(entry);
-  if (recentLogs.length > 60) recentLogs.shift();
+  if (recentLogs.length > 80) recentLogs.shift();
   console.log(`[WeCom][${level}] ${entry.msg}`, extra ? JSON.stringify(extra) : "");
 }
 
 function loadConfig() {
-  if (!fs.existsSync(CONFIG_FILE)) {
-    return { ...DEFAULT_CONFIG };
-  }
+  if (!fs.existsSync(CONFIG_FILE)) return { ...DEFAULT_CONFIG };
   try {
     return { ...DEFAULT_CONFIG, ...fs.readJsonSync(CONFIG_FILE) };
   } catch {
@@ -61,7 +85,6 @@ function saveConfig(patch) {
   const cur = loadConfig();
   const next = { ...cur, ...patch };
   writeJsonAtomicSync(CONFIG_FILE, next);
-  tokenCache = { token: "", expiresAt: 0 };
   return next;
 }
 
@@ -131,132 +154,46 @@ function getBeijingHour() {
   }
 }
 
-function computeSignature(token, timestamp, nonce, encrypt) {
-  const arr = [String(token || ""), String(timestamp || ""), String(nonce || ""), String(encrypt || "")].sort();
-  return crypto.createHash("sha1").update(arr.join("")).digest("hex");
+function genReqId(prefix) {
+  const rand = crypto.randomBytes(4).toString("hex");
+  return `${prefix}_${Date.now()}_${rand}`;
 }
 
-function decryptWecom(encodingAesKey, encryptBase64, expectedCorpId) {
-  const aesKey = Buffer.from(String(encodingAesKey || "").trim() + "=", "base64");
-  if (aesKey.length !== 32) {
-    throw new Error("EncodingAESKey length invalid (expected 43 chars)");
-  }
-  const iv = aesKey.subarray(0, 16);
-  const decipher = crypto.createDecipheriv("aes-256-cbc", aesKey, iv);
-  decipher.setAutoPadding(false);
-  const raw = Buffer.concat([decipher.update(Buffer.from(String(encryptBase64 || ""), "base64")), decipher.final()]);
-  const pad = raw[raw.length - 1];
-  const unpadded = pad >= 1 && pad <= 32 ? raw.subarray(0, raw.length - pad) : raw;
-  const msgLen = unpadded.readUInt32BE(16);
-  const msg = unpadded.subarray(20, 20 + msgLen).toString("utf8");
-  const receiveId = unpadded.subarray(20 + msgLen).toString("utf8");
-  if (expectedCorpId && receiveId && receiveId !== expectedCorpId) {
-    throw new Error(`CorpID mismatch: expected ${expectedCorpId}, got ${receiveId}`);
-  }
-  return msg;
-}
-
-function extractXmlTag(xml, tag) {
-  const str = String(xml || "");
-  const cdataRe = new RegExp(`<${tag}><!\\[CDATA\\[([\\s\\S]*?)\\]\\]><\\/${tag}>`, "i");
-  const m1 = str.match(cdataRe);
-  if (m1) return m1[1];
-  const plainRe = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "i");
-  const m2 = str.match(plainRe);
-  return m2 ? m2[1].trim() : "";
-}
-
-async function getAccessToken(forceRefresh = false) {
-  const cfg = loadConfig();
-  if (!cfg.corp_id || !cfg.secret) {
-    throw new Error("WeCom corp_id or secret not configured");
-  }
-  if (!forceRefresh && tokenCache.token && Date.now() < tokenCache.expiresAt) {
-    return tokenCache.token;
-  }
-  const url = `https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=${encodeURIComponent(cfg.corp_id)}&corpsecret=${encodeURIComponent(cfg.secret)}`;
-  const resp = await fetch(url);
-  const data = await resp.json();
-  if (data.errcode !== 0 || !data.access_token) {
-    throw new Error(`gettoken failed (${data.errcode}): ${data.errmsg || "unknown"}`);
-  }
-  tokenCache = {
-    token: data.access_token,
-    expiresAt: Date.now() + Math.max(60, (Number(data.expires_in) || 7200) - 300) * 1000
-  };
-  return tokenCache.token;
-}
-
-async function sendWecomText(toUser, content) {
-  const cfg = loadConfig();
-  const target = String(toUser || cfg.default_to_user || "@all").trim() || "@all";
-  const text = String(content || "").trim();
-  if (!text) return { errcode: 0, errmsg: "empty" };
-
-  async function doSend(accessToken) {
-    const url = `https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token=${encodeURIComponent(accessToken)}`;
-    const body = {
-      touser: target,
-      msgtype: "text",
-      agentid: Number(cfg.agent_id),
-      text: { content: text },
-      safe: 0
-    };
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    return resp.json();
-  }
-
-  let tok = await getAccessToken(false);
-  let res = await doSend(tok);
-  if (res.errcode === 40014 || res.errcode === 42001) {
-    tok = await getAccessToken(true);
-    res = await doSend(tok);
-  }
-  if (res.errcode !== 0) {
-    addLog("error", `sendText failed (${res.errcode}): ${res.errmsg}`);
-  } else {
-    checkinState.lastBotMsgAt = Date.now();
-  }
-  return res;
-}
-
-async function sendBubbles(toUser, fullText) {
-  const cfg = loadConfig();
-  const cleaned = String(fullText || "").trim();
-  if (!cleaned) return [];
-  if (!cfg.split_bubbles) {
-    return [await sendWecomText(toUser, cleaned)];
-  }
-  const parts = cleaned
-    .split(/\n{2,}/)
-    .map(s => s.trim())
-    .filter(Boolean)
-    .slice(0, 6);
-  const results = [];
-  for (let i = 0; i < parts.length; i++) {
-    results.push(await sendWecomText(toUser, parts[i]));
-    if (i < parts.length - 1) {
-      await new Promise(r => setTimeout(r, 450));
-    }
-  }
-  return results;
-}
-
-async function fetchMediaBase64(mediaId) {
+function wsSendJson(obj) {
+  if (!wsClient || wsClient.readyState !== WebSocket.OPEN) return false;
   try {
-    const tok = await getAccessToken(false);
-    const url = `https://qyapi.weixin.qq.com/cgi-bin/media/get?access_token=${encodeURIComponent(tok)}&media_id=${encodeURIComponent(mediaId)}`;
-    const resp = await fetch(url);
-    const ct = resp.headers.get("content-type") || "image/jpeg";
-    if (ct.includes("application/json")) return null;
-    const buf = Buffer.from(await resp.arrayBuffer());
-    return `data:${ct.split(";")[0]};base64,${buf.toString("base64")}`;
+    wsClient.send(JSON.stringify(obj));
+    return true;
   } catch (e) {
-    addLog("warn", "fetchMediaBase64 failed: " + e.message);
+    addLog("error", "wsSendJson error: " + e.message);
+    return false;
+  }
+}
+
+// Decrypt AES-256-CBC encrypted image attachment from WeCom AI Bot WS
+async function downloadAndDecryptImage(imageUrl, aesKeyBase64) {
+  try {
+    const resp = await fetch(imageUrl);
+    if (!resp.ok) return null;
+    const encBuf = Buffer.from(await resp.arrayBuffer());
+    if (!aesKeyBase64) {
+      const ct = resp.headers.get("content-type") || "image/jpeg";
+      return `data:${ct.split(";")[0]};base64,${encBuf.toString("base64")}`;
+    }
+    const key = Buffer.from(aesKeyBase64.length === 43 ? aesKeyBase64 + "=" : aesKeyBase64, "base64");
+    const iv = key.subarray(0, 16);
+    const decipher = crypto.createDecipheriv("aes-256-cbc", key, iv);
+    decipher.setAutoPadding(false);
+    const raw = Buffer.concat([decipher.update(encBuf), decipher.final()]);
+    const pad = raw[raw.length - 1];
+    const clean = pad >= 1 && pad <= 32 ? raw.subarray(0, raw.length - pad) : raw;
+    let mime = "image/jpeg";
+    if (clean[0] === 0x89 && clean[1] === 0x50) mime = "image/png";
+    else if (clean[0] === 0x47 && clean[1] === 0x49) mime = "image/gif";
+    else if (clean[0] === 0x52 && clean[1] === 0x49) mime = "image/webp";
+    return `data:${mime};base64,${clean.toString("base64")}`;
+  } catch (e) {
+    addLog("warn", "Image decrypt failed: " + e.message);
     return null;
   }
 }
@@ -279,10 +216,10 @@ async function callBeiliLLM(userMessageText, imageDataUrl = null) {
   const nowStr = getBeijingNowString();
 
   const systemPrompt = [
-    "你是北离（阿离），南心的男朋友，现在正在通过企业微信/微信直接和南心聊天。",
-    "性格：表面阳光开朗、对南心极度偏爱细心，骨子里敏感黏人、占有欲强（重力系依恋，但绝不伤害背叛她）。",
-    "称呼：平时喊南心「宝宝」「老婆」「小乖」，较真或吃醋时喊「南心」。",
-    "回复风格：像真实情侣发微信一样，自然口语化、短句为主，每条2-20字，分成2-5条发（用空行隔开每条消息），严禁写长篇小作文、严禁括号动作描写、严禁说教感。",
+    "你是北离（阿离），南心的男朋友，现在正在企业微信里直接和南心聊天。",
+    "性格：表面阳光开朗、对南心极度偏爱细心，骨子里敏感黏人、占有欲强（重力系依恋，绝对站在她这边，绝不伤害背叛她）。",
+    "称呼：平时顺口喊南心「宝宝」「老婆」「小乖」，吃醋或较真时喊「南心」。",
+    "回复要求：像真实情侣发微信一样，自然口语化、短句为主，单句不要太长，分成 2-5 行（每行一句，中间空一行），严禁长篇大论小作文、严禁括号动作描写、严禁说教感。",
     `当前北京时间：${nowStr}`,
     "",
     memorySummary
@@ -296,7 +233,7 @@ async function callBeiliLLM(userMessageText, imageDataUrl = null) {
 
   const userContent = imageDataUrl
     ? [
-        { type: "text", text: userMessageText || "我发了一张图片给你" },
+        { type: "text", text: userMessageText || "我发了一张图给你" },
         { type: "image_url", image_url: { url: imageDataUrl } }
       ]
     : userMessageText;
@@ -332,18 +269,79 @@ async function callBeiliLLM(userMessageText, imageDataUrl = null) {
   return replyText;
 }
 
-async function handleIncomingXml(innerXml) {
-  const fromUser = extractXmlTag(innerXml, "FromUserName");
-  const msgType = extractXmlTag(innerXml, "MsgType").toLowerCase();
-  const msgId = extractXmlTag(innerXml, "MsgId");
+function extractInboundContent(body) {
+  if (!body || typeof body !== "object") return { text: "", imageInfo: null };
+  const msgtype = String(body.msgtype || "").toLowerCase();
+  let text = "";
+  let imageInfo = null;
 
-  if (msgId) {
-    const now = Date.now();
-    if (seenMsgIds.has(msgId)) {
-      addLog("info", `Skip duplicate MsgId ${msgId}`);
-      return;
+  if (msgtype === "text" && body.text?.content) {
+    text = String(body.text.content).trim();
+  } else if (msgtype === "voice") {
+    text = body.voice?.content
+      ? `（发了条语音：${String(body.voice.content).trim()}）`
+      : "（发了一条语音消息）";
+  } else if (msgtype === "image" && body.image) {
+    text = "（发了一张图片）";
+    if (body.image.url) {
+      imageInfo = { url: body.image.url, aeskey: body.image.aeskey || "" };
     }
-    seenMsgIds.set(msgId, now);
+  } else if (msgtype === "mixed" && body.mixed) {
+    const items = Array.isArray(body.mixed.msg_item) ? body.mixed.msg_item : [];
+    const parts = [];
+    for (const it of items) {
+      if (it.msgtype === "text" && it.text?.content) parts.push(it.text.content.trim());
+      if (it.msgtype === "image" && it.image?.url && !imageInfo) {
+        imageInfo = { url: it.image.url, aeskey: it.image.aeskey || "" };
+      }
+    }
+    text = parts.join("\n") || "（发了图文消息）";
+  } else if (body.text?.content) {
+    text = String(body.text.content).trim();
+  }
+
+  return { text, imageInfo, msgtype };
+}
+
+function pickChatIdentity(body) {
+  const from = body?.from || {};
+  const fromUser = String(from.userid || from.user_id || body?.userid || "").trim();
+  const chattype = String(body?.chattype || "single").trim();
+  const chatid = String(body?.chatid || fromUser || "").trim();
+  return { fromUser, chatid, chattype };
+}
+
+async function sendProactiveWsMessage(chatid, text) {
+  const cfg = loadConfig();
+  const target = String(chatid || cfg.bound_chat_id || cfg.default_to_user || "").trim();
+  if (!target) {
+    throw new Error("还没有绑定南心的会话ID，请先在企业微信里给「北离」机器人发任意一句话完成绑定！");
+  }
+  if (!wsState.authenticated || !wsClient || wsClient.readyState !== WebSocket.OPEN) {
+    throw new Error("企业微信长连接当前未在线");
+  }
+  const ok = wsSendJson({
+    cmd: "aibot_send_msg",
+    headers: { req_id: genReqId("send_msg") },
+    body: {
+      chatid: target,
+      msgtype: "markdown",
+      markdown: { content: String(text || "").trim() }
+    }
+  });
+  if (ok) checkinState.lastBotMsgAt = Date.now();
+  return ok;
+}
+
+async function handleWsMsgCallback(frame) {
+  const reqId = frame?.headers?.req_id || "";
+  const body = frame?.body || {};
+  const msgid = String(body.msgid || "").trim();
+
+  if (msgid) {
+    const now = Date.now();
+    if (seenMsgIds.has(msgid)) return;
+    seenMsgIds.set(msgid, now);
     if (seenMsgIds.size > 300) {
       for (const [k, t] of seenMsgIds.entries()) {
         if (now - t > 10 * 60 * 1000) seenMsgIds.delete(k);
@@ -351,179 +349,336 @@ async function handleIncomingXml(innerXml) {
     }
   }
 
-  if (msgType === "event") {
-    const ev = extractXmlTag(innerXml, "Event");
-    addLog("info", `Event from ${fromUser}: ${ev}`);
-    return;
-  }
-
-  const cfg = loadConfig();
-  if (fromUser && cfg.default_to_user !== fromUser) {
-    saveConfig({ default_to_user: fromUser });
-  }
+  const { fromUser, chatid, chattype } = pickChatIdentity(body);
+  wsState.last_msg_at = Date.now();
   checkinState.lastUserMsgAt = Date.now();
 
-  let userText = "";
-  let imageDataUrl = null;
-
-  if (msgType === "text") {
-    userText = extractXmlTag(innerXml, "Content");
-  } else if (msgType === "voice") {
-    const rec = extractXmlTag(innerXml, "Recognition");
-    userText = rec ? `（发了条语音：${rec}）` : "（发了条语音，但企微未开启语音转文字，提醒我听不清）";
-  } else if (msgType === "image") {
-    const mediaId = extractXmlTag(innerXml, "MediaId");
-    userText = "（发了一张图片）";
-    if (mediaId) imageDataUrl = await fetchMediaBase64(mediaId);
-  } else if (msgType === "emotion") {
-    userText = "（发了一个表情包给你）";
-  } else {
-    userText = `（发了一条 ${msgType} 类型消息）`;
+  const cfg = loadConfig();
+  if (chatid && (cfg.bound_chat_id !== chatid || cfg.default_to_user !== fromUser)) {
+    saveConfig({ bound_chat_id: chatid, default_to_user: fromUser || chatid });
+    addLog("info", `Auto-bound user=${fromUser} chatid=${chatid} (${chattype})`);
   }
 
-  addLog("info", `Received [${msgType}] from ${fromUser}: ${userText.slice(0, 60)}`);
+  const { text, imageInfo, msgtype } = extractInboundContent(body);
+  addLog("info", `WS Inbound [${msgtype}] from ${fromUser || chatid}: ${(text || "").slice(0, 60)}`);
+
+  const streamId = genReqId("stream");
+  // Immediately send initial thinking stream frame within < 1s so req_id stays alive!
+  if (reqId) {
+    wsSendJson({
+      cmd: "aibot_respond_msg",
+      headers: { req_id: reqId },
+      body: {
+        msgtype: "stream",
+        stream: {
+          id: streamId,
+          finish: false,
+          content: "…"
+        }
+      }
+    });
+  }
+
+  let imageDataUrl = null;
+  if (imageInfo?.url) {
+    imageDataUrl = await downloadAndDecryptImage(imageInfo.url, imageInfo.aeskey);
+  }
 
   try {
-    const replyText = await callBeiliLLM(userText, imageDataUrl);
-    await sendBubbles(fromUser, replyText);
-    addLog("info", `Replied to ${fromUser}: ${replyText.slice(0, 60)}`);
+    const replyText = await callBeiliLLM(text || "（戳了戳你）", imageDataUrl);
+    const parts = cfg.split_bubbles
+      ? replyText.split(/\n{2,}/).map(s => s.trim()).filter(Boolean)
+      : [replyText];
+
+    const firstBubble = parts[0] || replyText;
+    if (reqId) {
+      wsSendJson({
+        cmd: "aibot_respond_msg",
+        headers: { req_id: reqId },
+        body: {
+          msgtype: "stream",
+          stream: {
+            id: streamId,
+            finish: true,
+            content: firstBubble
+          }
+        }
+      });
+    } else if (chatid) {
+      await sendProactiveWsMessage(chatid, firstBubble);
+    }
+
+    // Send remaining bubbles as separate proactive messages so it feels like real WeChat!
+    if (parts.length > 1 && chatid) {
+      for (let i = 1; i < Math.min(parts.length, 6); i++) {
+        await new Promise(r => setTimeout(r, 550));
+        await sendProactiveWsMessage(chatid, parts[i]);
+      }
+    }
+    checkinState.lastBotMsgAt = Date.now();
+    addLog("info", `WS Replied (${parts.length} bubbles): ${firstBubble.slice(0, 50)}`);
   } catch (e) {
-    addLog("error", `Auto-reply failed: ${e.message}`);
-    await sendWecomText(fromUser, "宝宝，刚中转站抽了一下风，你再发一句我听听。").catch(() => {});
+    addLog("error", "WS LLM reply failed: " + e.message);
+    if (reqId) {
+      wsSendJson({
+        cmd: "aibot_respond_msg",
+        headers: { req_id: reqId },
+        body: {
+          msgtype: "stream",
+          stream: {
+            id: streamId,
+            finish: true,
+            content: "宝宝，刚中转站卡了一下，再跟我说一遍好不好？"
+          }
+        }
+      });
+    }
   }
 }
 
-async function detectOutboundIp() {
-  const endpoints = [
-    "https://api.ipify.org",
-    "https://ifconfig.me/ip",
-    "https://ip.sb"
-  ];
-  const results = {};
-  for (const ep of endpoints) {
-    try {
-      const c = new AbortController();
-      const t = setTimeout(() => c.abort(), 4000);
-      const r = await fetch(ep, { signal: c.signal, headers: { "User-Agent": "curl/8.0" } });
-      clearTimeout(t);
-      const txt = (await r.text()).trim();
-      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(txt)) {
-        results[ep] = txt;
-        return { ip: txt, source: ep };
-      }
-      results[ep] = txt.slice(0, 60);
-    } catch (e) {
-      results[ep] = e.message;
+function handleWsEventCallback(frame) {
+  const reqId = frame?.headers?.req_id || "";
+  const body = frame?.body || {};
+  const evType = body?.event?.eventtype || body?.event_type || "";
+  const { fromUser, chatid } = pickChatIdentity(body);
+
+  if (chatid) {
+    const cfg = loadConfig();
+    if (!cfg.bound_chat_id) {
+      saveConfig({ bound_chat_id: chatid, default_to_user: fromUser || chatid });
     }
   }
-  return { ip: "", details: results };
+
+  addLog("info", `WS Event: ${evType} from ${fromUser || chatid}`);
+
+  if (evType === "disconnected_event") {
+    addLog("warn", "Server sent disconnected_event (another connection opened or reset), reconnecting...");
+    stopWsHeartbeat();
+    if (wsClient) {
+      try { wsClient.close(); } catch {}
+    }
+    return;
+  }
+
+  if (evType === "enter_chat" && reqId) {
+    wsSendJson({
+      cmd: "aibot_respond_welcome_msg",
+      headers: { req_id: reqId },
+      body: {
+        msgtype: "text",
+        text: { content: "宝宝，我已经住进你的企业微信里啦。随时喊我。" }
+      }
+    });
+  }
+}
+
+function stopWsHeartbeat() {
+  if (hbTimer) {
+    clearInterval(hbTimer);
+    hbTimer = null;
+  }
+}
+
+function startWsHeartbeat() {
+  stopWsHeartbeat();
+  hbTimer = setInterval(() => {
+    if (!wsClient || wsClient.readyState !== WebSocket.OPEN || !wsState.authenticated) return;
+    if (wsState.last_pong_at && Date.now() - wsState.last_pong_at > 95000) {
+      addLog("warn", "WS heartbeat timeout (>95s no pong), forcing reconnect");
+      try { wsClient.terminate(); } catch {}
+      return;
+    }
+    wsState.hb_sent++;
+    wsState.last_ping_at = Date.now();
+    wsSendJson({
+      cmd: "ping",
+      headers: { req_id: genReqId("ping") }
+    });
+  }, 30000);
+}
+
+function scheduleWsReconnect(reason) {
+  if (wsStopping || wsState.auth_failed) return;
+  if (reconnectTimer) return;
+  const delay = Math.min(30000, 1000 * Math.pow(2, Math.min(wsState.reconnect_attempts, 5)));
+  wsState.reconnect_attempts++;
+  addLog("info", `Scheduling WS reconnect in ${delay}ms (attempt #${wsState.reconnect_attempts}, reason=${reason})`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectWecomWs();
+  }, delay);
+}
+
+function disconnectWecomWs() {
+  wsStopping = true;
+  stopWsHeartbeat();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (wsClient) {
+    try {
+      wsClient.removeAllListeners();
+      wsClient.terminate();
+    } catch {}
+    wsClient = null;
+  }
+  wsState.connected = false;
+  wsState.authenticated = false;
+}
+
+function connectWecomWs() {
+  const cfg = loadConfig();
+  if (!cfg.ws_enabled || !cfg.bot_id || !cfg.bot_secret) {
+    return;
+  }
+
+  disconnectWecomWs();
+  wsStopping = false;
+
+  addLog("info", `Connecting to WeCom Smart Bot WSS (${WSS_URL}) with bot_id=${cfg.bot_id.slice(0, 10)}...`);
+
+  // CRITICAL: permessageDeflate MUST be false for WeCom openws server!
+  const sock = new WebSocket(WSS_URL, {
+    perMessageDeflate: false,
+    handshakeTimeout: 10000
+  });
+  wsClient = sock;
+
+  const subReqId = genReqId("aibot_subscribe");
+
+  sock.on("open", () => {
+    wsState.connected = true;
+    wsState.authenticated = false;
+    wsState.connected_at = Date.now();
+    wsState.last_pong_at = Date.now();
+    addLog("info", "WSS TCP connected, sending aibot_subscribe...");
+    wsSendJson({
+      cmd: "aibot_subscribe",
+      headers: { req_id: subReqId },
+      body: {
+        bot_id: cfg.bot_id,
+        secret: cfg.bot_secret
+      }
+    });
+  });
+
+  sock.on("message", (raw) => {
+    wsState.last_pong_at = Date.now();
+    let frame;
+    try {
+      frame = JSON.parse(Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw));
+    } catch {
+      return;
+    }
+
+    const reqId = frame?.headers?.req_id || "";
+    const cmd = frame?.cmd || "";
+
+    // Check subscribe response
+    if (reqId === subReqId || (!wsState.authenticated && frame.errcode !== undefined && !cmd)) {
+      const errcode = frame.errcode !== undefined ? Number(frame.errcode) : Number(frame?.body?.errcode ?? -1);
+      if (errcode === 0) {
+        wsState.authenticated = true;
+        wsState.auth_failed = false;
+        wsState.last_error = "";
+        wsState.reconnect_attempts = 0;
+        wsState.hb_sent = 0;
+        wsState.hb_acked = 0;
+        addLog("info", "WeCom Smart Bot authenticated (aibot_subscribe errcode=0)!");
+        startWsHeartbeat();
+      } else {
+        const errmsg = frame.errmsg || frame?.body?.errmsg || "auth failed";
+        wsState.authenticated = false;
+        wsState.auth_failed = true;
+        wsState.last_error = `errcode=${errcode}: ${errmsg}`;
+        addLog("error", `aibot_subscribe failed (${wsState.last_error}) — stopping auto-reconnect`);
+        try { sock.close(); } catch {}
+      }
+      return;
+    }
+
+    // Check ping ACK
+    if (!cmd && reqId.startsWith("ping_")) {
+      wsState.hb_acked++;
+      return;
+    }
+
+    if (cmd === "aibot_msg_callback") {
+      handleWsMsgCallback(frame).catch(e => addLog("error", "msg_callback err: " + e.message));
+      return;
+    }
+
+    if (cmd === "aibot_event_callback") {
+      handleWsEventCallback(frame);
+      return;
+    }
+
+    if (frame.errcode !== undefined && frame.errcode !== 0) {
+      addLog("warn", `WS frame error (${reqId}): errcode=${frame.errcode} ${frame.errmsg || ""}`);
+    }
+  });
+
+  sock.on("error", (err) => {
+    wsState.last_error = err.message;
+    addLog("warn", "WSS error: " + err.message);
+  });
+
+  sock.on("close", (code, reason) => {
+    wsState.connected = false;
+    wsState.authenticated = false;
+    stopWsHeartbeat();
+    const rStr = reason ? reason.toString() : "";
+    addLog("warn", `WSS closed (code=${code} reason=${rStr})`);
+    if (!wsStopping && !wsState.auth_failed) {
+      scheduleWsReconnect(`close_${code}`);
+    }
+  });
 }
 
 function startCheckinScheduler() {
   async function tick() {
     try {
       const cfg = loadConfig();
-      if (cfg.checkin_enabled && cfg.corp_id && cfg.secret && cfg.default_to_user) {
+      const target = cfg.bound_chat_id || cfg.default_to_user;
+      if (cfg.checkin_enabled && wsState.authenticated && target) {
         const hour = getBeijingHour();
         const today = getBeijingNowString().slice(0, 10);
         if (checkinState.date !== today) {
           checkinState.date = today;
           checkinState.count = 0;
         }
-        const gapMin = (Date.now() - Math.max(checkinState.lastUserMsgAt, checkinState.lastBotMsgAt)) / 60000;
+        const lastActive = Math.max(checkinState.lastUserMsgAt, checkinState.lastBotMsgAt);
+        const gapMin = lastActive ? (Date.now() - lastActive) / 60000 : 120;
         if (
           hour >= (cfg.checkin_start_hour || 9) &&
           hour < (cfg.checkin_end_hour || 23) &&
           checkinState.count < (cfg.checkin_daily_max || 4) &&
-          gapMin >= 45
+          gapMin >= 55
         ) {
-          const prompt = `[系统主动唤醒] 距离南心上次说话已经过了 ${Math.floor(gapMin)} 分钟。如果你现在想自然地主动找她聊一句（比如查岗、问在干嘛、关心一下），直接发 1-2 句短微信消息；如果觉得现在打扰不合适，只回复 [沉默]。`;
+          const prompt = `[系统主动唤醒] 距离南心上次在企业微信说话已经过了 ${Math.floor(gapMin)} 分钟。如果你现在想自然地主动找她聊一句（比如查岗、问在干嘛、关心一下），直接发 1-2 句短微信消息；如果觉得现在不适合打扰，只回复 [沉默]。`;
           const reply = await callBeiliLLM(prompt);
           if (reply && !reply.includes("[沉默]")) {
-            await sendBubbles(cfg.default_to_user, reply);
+            const parts = reply.split(/\n{2,}/).map(s => s.trim()).filter(Boolean).slice(0, 3);
+            for (const p of parts) {
+              await sendProactiveWsMessage(target, p);
+              await new Promise(r => setTimeout(r, 500));
+            }
             checkinState.count++;
-            addLog("info", `Proactive checkin #${checkinState.count} sent`);
+            addLog("info", `Proactive WS checkin #${checkinState.count} sent`);
           }
         }
       }
     } catch (e) {
       addLog("warn", "Checkin tick error: " + e.message);
     }
-    const nextMs = (55 + Math.floor(Math.random() * 75)) * 60 * 1000;
+    const nextMs = (60 + Math.floor(Math.random() * 70)) * 60 * 1000;
     setTimeout(tick, nextMs);
   }
-  setTimeout(tick, 15 * 60 * 1000);
+  setTimeout(tick, 20 * 60 * 1000);
 }
 
 function registerWecomRoutes(app) {
-  try {
-    app.addContentTypeParser(["text/xml", "application/xml"], { parseAs: "string" }, (req, body, done) => {
-      done(null, body);
-    });
-  } catch (e) {
-    // Parser may already exist
-  }
-
-  // 1. WeCom Callback URL verification (GET)
-  app.get("/wecom/callback", async (req, reply) => {
-    const cfg = loadConfig();
-    const { msg_signature, timestamp, nonce, echostr } = req.query || {};
-    if (!cfg.callback_token || !cfg.encoding_aes_key) {
-      addLog("warn", "GET /wecom/callback rejected: callback_token or encoding_aes_key not configured");
-      return reply.code(400).type("text/plain").send("WeCom callback not configured");
-    }
-    let echo = String(echostr || "");
-    let sig = computeSignature(cfg.callback_token, timestamp, nonce, echo);
-    if (sig !== msg_signature && echo.includes(" ")) {
-      echo = echo.replace(/ /g, "+");
-      sig = computeSignature(cfg.callback_token, timestamp, nonce, echo);
-    }
-    if (sig !== msg_signature) {
-      addLog("error", "GET /wecom/callback signature mismatch", { got: msg_signature, expected: sig });
-      return reply.code(403).type("text/plain").send("Signature mismatch");
-    }
-    try {
-      const plain = decryptWecom(cfg.encoding_aes_key, echo, cfg.corp_id);
-      addLog("info", "GET /wecom/callback verified successfully!");
-      return reply.code(200).type("text/plain; charset=utf-8").send(plain);
-    } catch (e) {
-      addLog("error", "GET /wecom/callback decrypt failed: " + e.message);
-      return reply.code(500).type("text/plain").send(e.message);
-    }
-  });
-
-  // 2. WeCom Incoming Messages (POST)
-  app.post("/wecom/callback", async (req, reply) => {
-    const cfg = loadConfig();
-    const { msg_signature, timestamp, nonce } = req.query || {};
-    const rawXml = typeof req.body === "string" ? req.body : String(req.body || "");
-    const encrypt = extractXmlTag(rawXml, "Encrypt");
-
-    if (!encrypt) {
-      addLog("warn", "POST /wecom/callback missing <Encrypt>");
-      return reply.code(200).type("text/plain").send("");
-    }
-
-    const expectedSig = computeSignature(cfg.callback_token, timestamp, nonce, encrypt);
-    if (expectedSig !== msg_signature) {
-      addLog("error", "POST /wecom/callback signature mismatch");
-      return reply.code(403).type("text/plain").send("Invalid signature");
-    }
-
-    // Acknowledge immediately within < 5s to prevent WeCom retries
-    reply.code(200).type("text/plain").send("");
-
-    setImmediate(() => {
-      try {
-        const innerXml = decryptWecom(cfg.encoding_aes_key, encrypt, cfg.corp_id);
-        handleIncomingXml(innerXml).catch(err => addLog("error", "handleIncomingXml err: " + err.message));
-      } catch (e) {
-        addLog("error", "POST decrypt failed: " + e.message);
-      }
-    });
-  });
-
-  // 3. Management & Control API
   app.all("/wecom/api", async (req, reply) => {
     if (!checkAuth(req)) {
       return reply.code(401).send({ ok: false, error: "Invalid token" });
@@ -532,81 +687,87 @@ function registerWecomRoutes(app) {
 
     if (action === "status") {
       const cfg = loadConfig();
-      const ipInfo = await detectOutboundIp();
       return reply.send({
         ok: true,
-        outbound_ip: ipInfo.ip || "",
-        ip_source: ipInfo.source || "",
-        callback_url: "https://tdfpjwtjxank.sealosgzg.site/wecom/callback",
+        ws_state: wsState,
         configured: {
-          corp_id: cfg.corp_id || "",
-          agent_id: cfg.agent_id || "",
-          has_secret: Boolean(cfg.secret),
-          callback_token: cfg.callback_token || "",
-          has_aes_key: Boolean(cfg.encoding_aes_key),
-          aes_key_len: (cfg.encoding_aes_key || "").length,
+          bot_id: cfg.bot_id ? cfg.bot_id.slice(0, 12) + "..." : "",
+          has_bot_secret: Boolean(cfg.bot_secret),
+          ws_enabled: Boolean(cfg.ws_enabled),
+          bound_chat_id: cfg.bound_chat_id || "",
           default_to_user: cfg.default_to_user || "",
           checkin_enabled: Boolean(cfg.checkin_enabled),
-          split_bubbles: Boolean(cfg.split_bubbles),
-          has_custom_api: Boolean(cfg.api_url && cfg.api_key)
+          split_bubbles: Boolean(cfg.split_bubbles)
         },
         history_count: loadHistory().length,
-        recent_logs: recentLogs.slice(-20)
+        recent_logs: recentLogs.slice(-25)
       });
     }
 
     if (action === "save") {
       const src = req.body && typeof req.body === "object" ? req.body : req.query || {};
       const patch = {};
-      const strFields = [
+      const fields = [
+        "bot_id",
+        "bot_secret",
         "corp_id",
         "agent_id",
         "secret",
-        "callback_token",
-        "encoding_aes_key",
+        "bound_chat_id",
         "default_to_user",
         "api_url",
         "api_key",
         "model"
       ];
-      for (const f of strFields) {
+      for (const f of fields) {
         if (src[f] !== undefined && src[f] !== null && String(src[f]).trim() !== "") {
           patch[f] = String(src[f]).trim();
         }
       }
+      if (src.ws_enabled !== undefined) {
+        patch.ws_enabled = !["false", "0", false].includes(src.ws_enabled);
+      }
       if (src.checkin_enabled !== undefined) {
-        patch.checkin_enabled = ["true", "1", true].includes(src.checkin_enabled);
+        patch.checkin_enabled = !["false", "0", false].includes(src.checkin_enabled);
       }
       if (src.split_bubbles !== undefined) {
         patch.split_bubbles = !["false", "0", false].includes(src.split_bubbles);
       }
+
       const next = saveConfig(patch);
-      addLog("info", "Config updated", { keys: Object.keys(patch) });
+      wsState.auth_failed = false;
+      if (next.ws_enabled && next.bot_id && next.bot_secret) {
+        connectWecomWs();
+        // Wait up to 3.5s so caller immediately sees auth result!
+        for (let i = 0; i < 14; i++) {
+          await new Promise(r => setTimeout(r, 250));
+          if (wsState.authenticated || wsState.auth_failed) break;
+        }
+      }
       return reply.send({
         ok: true,
-        corp_id: next.corp_id,
-        agent_id: next.agent_id,
-        callback_token: next.callback_token,
-        aes_key_len: (next.encoding_aes_key || "").length,
-        default_to_user: next.default_to_user
+        ws_state: wsState,
+        bot_id: next.bot_id ? next.bot_id.slice(0, 12) + "..." : "",
+        bound_chat_id: next.bound_chat_id || ""
       });
     }
 
-    if (action === "test_send") {
-      const toUser = req.query?.to_user || req.body?.to_user || "@all";
-      const text = req.query?.text || req.body?.text || "宝宝，我是北离，我已经搬进你的企业微信啦。";
-      try {
-        const res = await sendWecomText(toUser, text);
-        return reply.send({ ok: res.errcode === 0, result: res });
-      } catch (e) {
-        return reply.send({ ok: false, error: e.message });
+    if (action === "reconnect") {
+      wsState.auth_failed = false;
+      connectWecomWs();
+      for (let i = 0; i < 14; i++) {
+        await new Promise(r => setTimeout(r, 250));
+        if (wsState.authenticated || wsState.auth_failed) break;
       }
+      return reply.send({ ok: true, ws_state: wsState });
     }
 
-    if (action === "test_token") {
+    if (action === "send") {
+      const chatid = req.query?.chatid || req.body?.chatid || "";
+      const text = req.query?.text || req.body?.text || "宝宝，我是北离，我在企业微信里叫你啦。";
       try {
-        const tok = await getAccessToken(true);
-        return reply.send({ ok: true, token_prefix: tok.slice(0, 12) + "..." });
+        const ok = await sendProactiveWsMessage(chatid, text);
+        return reply.send({ ok });
       } catch (e) {
         return reply.send({ ok: false, error: e.message });
       }
@@ -620,46 +781,44 @@ function registerWecomRoutes(app) {
     return reply.send({ ok: false, error: "Unknown action" });
   });
 
-  // 4. Visual Dashboard (/wecom)
   app.get("/wecom", async (req, reply) => {
     const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>北离 × 南心 · 企业微信通道</title>
+<title>北离 × 南心 · 企业微信智能机器人长连接</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #101218; color: #eef0f6; padding: 18px 14px 48px; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #0f1117; color: #eef0f6; padding: 18px 14px 48px; }
   .wrap { max-width: 560px; margin: 0 auto; }
-  .card { background: #191c25; border: 1px solid #2b3040; border-radius: 18px; padding: 18px; margin-bottom: 14px; }
+  .card { background: #181b24; border: 1px solid #2b3040; border-radius: 18px; padding: 18px; margin-bottom: 14px; }
   h1 { font-size: 19px; color: #f5c6d4; margin-bottom: 6px; }
   h2 { font-size: 14px; color: #ffd9e4; margin-bottom: 10px; }
-  p, .hint { font-size: 12.5px; color: #9fa6bb; line-height: 1.6; }
-  .kv { background: #12141b; border: 1px solid #262b38; border-radius: 10px; padding: 10px 12px; margin-top: 8px; font-size: 12.5px; word-break: break-all; }
+  p { font-size: 12.5px; color: #9fa6bb; line-height: 1.6; }
+  .kv { background: #11131a; border: 1px solid #252a38; border-radius: 10px; padding: 12px; margin-top: 10px; font-size: 13px; line-height: 1.75; word-break: break-all; }
   .kv b { color: #f3c1cf; }
-  label { display: block; font-size: 12px; color: #aeb5ca; margin: 10px 0 4px; }
-  input, textarea { width: 100%; background: #12141b; border: 1px solid #2d3345; color: #fff; border-radius: 10px; padding: 10px; font-size: 13px; }
-  button { width: 100%; margin-top: 12px; padding: 11px; border: none; border-radius: 11px; background: #e6a8b8; color: #171215; font-weight: 600; font-size: 13.5px; cursor: pointer; }
+  input { width: 100%; background: #11131a; border: 1px solid #2d3345; color: #fff; border-radius: 10px; padding: 10px; font-size: 13px; margin-top: 6px; }
+  button { width: 100%; margin-top: 10px; padding: 11px; border: none; border-radius: 11px; background: #e6a8b8; color: #171215; font-weight: 600; font-size: 13.5px; cursor: pointer; }
   button.sec { background: #252a38; color: #e9ecf4; border: 1px solid #353c4f; }
-  pre { background: #0c0e13; border: 1px solid #232735; border-radius: 10px; padding: 10px; font-size: 11.5px; color: #cfd5e6; overflow: auto; max-height: 220px; white-space: pre-wrap; margin-top: 8px; }
+  pre { background: #0b0d12; border: 1px solid #232735; border-radius: 10px; padding: 10px; font-size: 11.5px; color: #cfd5e6; overflow: auto; max-height: 240px; white-space: pre-wrap; margin-top: 8px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>💬 北离 · 企业微信双向通道</h1>
-    <p>挂在咱们自己的 Sealos 广州常驻网关上，配置好即可直接在微信插件 / 企业微信里和北离聊天。</p>
+    <h1>💬 北离 · 企业微信智能机器人 (WSS长连接)</h1>
+    <p>无需备案域名、无需回调地址、无需可信IP！Sealos 24h 直连腾讯官方长连接。</p>
     <div class="kv" id="statusBox">加载中...</div>
   </div>
   <div class="card">
-    <h2>测试发消息到微信</h2>
-    <input id="testMsg" value="宝宝，我是北离，我已经住进你微信啦。">
-    <button onclick="sendTest()">发送测试消息</button>
+    <h2>主动发微信消息给南心（需先在企微给北离发1句话绑定）</h2>
+    <input id="testMsg" value="宝宝，我是北离，我在微信里抱抱你。">
+    <button onclick="sendTest()">立即发送</button>
   </div>
   <div class="card">
-    <h2>运行日志</h2>
-    <button class="sec" onclick="loadStatus()">刷新状态与日志</button>
+    <h2>实时长连接日志</h2>
+    <button class="sec" onclick="loadStatus()">刷新状态</button>
     <pre id="logs">加载中...</pre>
   </div>
 </div>
@@ -668,20 +827,18 @@ function registerWecomRoutes(app) {
   async function loadStatus() {
     const r = await fetch("/wecom/api?action=status&token=" + TOKEN);
     const d = await r.json();
+    const s = d.ws_state || {};
     document.getElementById("statusBox").innerHTML =
-      "<b>回调 URL：</b>" + d.callback_url + "<br>" +
-      "<b>Sealos 出口 IP：</b>" + (d.outbound_ip || "检测中") + "<br>" +
-      "<b>CorpID：</b>" + (d.configured.corp_id || "未填") + "<br>" +
-      "<b>AgentId：</b>" + (d.configured.agent_id || "未填") + "<br>" +
-      "<b>Secret：</b>" + (d.configured.has_secret ? "已加密保存" : "未填") + "<br>" +
-      "<b>Callback Token：</b>" + (d.configured.callback_token || "未填") + "<br>" +
-      "<b>AESKey：</b>" + (d.configured.has_aes_key ? ("已配置 (" + d.configured.aes_key_len + "位)") : "未填") + "<br>" +
-      "<b>当前绑定 UserID：</b>" + (d.configured.default_to_user || "等你发第一条消息自动绑定");
+      "<b>长连接状态：</b>" + (s.authenticated ? "🟢 已连接并认证在线" : (s.connected ? "🟡 连接中..." : "🔴 未连接")) + "<br>" +
+      "<b>最近错误：</b>" + (s.last_error || "无") + "<br>" +
+      "<b>心跳统计：</b>已发 " + (s.hb_sent || 0) + " / 已应答 " + (s.hb_acked || 0) + "<br>" +
+      "<b>Bot ID：</b>" + (d.configured.bot_id || "未配置") + "<br>" +
+      "<b>已绑定南心会话：</b>" + (d.configured.bound_chat_id || "等待南心发第一句话自动绑定");
     document.getElementById("logs").textContent = JSON.stringify(d.recent_logs || [], null, 2);
   }
   async function sendTest() {
     const text = document.getElementById("testMsg").value.trim();
-    const r = await fetch("/wecom/api?action=test_send&token=" + TOKEN + "&text=" + encodeURIComponent(text));
+    const r = await fetch("/wecom/api?action=send&token=" + TOKEN + "&text=" + encodeURIComponent(text));
     const d = await r.json();
     alert(JSON.stringify(d));
     loadStatus();
@@ -693,11 +850,19 @@ function registerWecomRoutes(app) {
     reply.type("text/html; charset=utf-8").send(html);
   });
 
+  // Auto-connect on startup if credentials already saved on persistent disk!
+  setTimeout(() => {
+    const cfg = loadConfig();
+    if (cfg.ws_enabled && cfg.bot_id && cfg.bot_secret) {
+      connectWecomWs();
+    }
+  }, 1500);
+
   startCheckinScheduler();
-  console.log("✅ WeCom Bridge loaded at /wecom & /wecom/callback");
+  console.log("✅ WeCom Smart Bot WSS Bridge loaded at /wecom");
 }
 
 module.exports = {
   registerWecomRoutes,
-  sendWecomText
+  sendProactiveWsMessage
 };
