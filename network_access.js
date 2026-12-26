@@ -31,6 +31,7 @@ function decideRequestAccess({
     requestPath.startsWith("/piggy") ||
     requestPath.startsWith("/memory") ||
     requestPath.startsWith("/mcp") ||
+    requestPath.startsWith("/wecom") ||
     requestPath === "/healthz" ||
     requestPath === "/test-bark"
   ) {

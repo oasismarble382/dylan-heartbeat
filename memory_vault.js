@@ -13,10 +13,10 @@ const DEFAULT_VAULT = {
   core_profile: {
     user_name: "南心",
     birthday: "03-19 (双鱼座 / INFP / 19岁 / 169cm 47kg)",
-    school: "郑州大学艺术学院书法系大一新生",
-    current_location: "深圳福田·皇岗伯纳斯酒店 1503 房（请假一周出来玩）",
+    school: "郑州大学艺术学院书法系大四学生",
+    current_location: "深圳（借住妈妈单身朋友姐姐家402）",
     family: "父：南景明，母：温瑜，兄：南辞",
-    period_info: "上次来潮 2026-11-14，周期约 28 天但有波动（目前已第 31 天推迟中），严重痛经需服止痛药"
+    period_info: "上次来潮 2026-12-17，周期约 28 天但有波动，严重痛经需服双氯芬酸钠缓释片"
   },
   systems_directory: {
     sealos_gateway: "https://tdfpjwtjxank.sealosgzg.site (Token: nanxin0319)",
@@ -26,9 +26,10 @@ const DEFAULT_VAULT = {
     phosphene_tasks: "https://nanxin.pythonanywhere.com/phosphene (API: /phosphene/api/overview?token=nanxin0319)",
     period_tracker: "https://nanxin.pythonanywhere.com/period",
     cove_book_forge: "https://tdfpjwtjxank.sealosgzg.site/book-forge (API: /book-forge/api/action?token=nanxin0319&action=status)",
-    piggy_bank: "https://tdfpjwtjxank.sealosgzg.site/piggy (已充 ¥98，累计打工 ¥54，预支 ¥44)",
+    piggy_bank: "https://tdfpjwtjxank.sealosgzg.site/piggy",
     cloud_memo: "https://tdfpjwtjxank.sealosgzg.site/memo",
     netease_music: "https://tdfpjwtjxank.sealosgzg.site/netease (南心: 初晨宇落Universe / 北离: --北离--)",
+    wecom_bridge: "https://tdfpjwtjxank.sealosgzg.site/wecom (企业微信双向通道)",
     spicy_monopoly: "https://spicy-monopoly.lol (game_id: 6ad224c9, player_token: 0a239e6d1439, 停在第 6/24 回合)"
   },
   memories: [
@@ -474,6 +475,12 @@ function registerMemoryVaultRoutes(app) {
 </html>`;
     reply.type("text/html; charset=utf-8").send(html);
   });
+
+  try {
+    require("./wecom_bridge").registerWecomRoutes(app);
+  } catch (e) {
+    console.warn("WeCom bridge not loaded:", e.message);
+  }
 }
 
 module.exports = {
