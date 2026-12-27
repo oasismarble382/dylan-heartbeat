@@ -3,6 +3,11 @@
 
 const fs = require("fs-extra");
 const { runtimeFile, writeJsonAtomicSync } = require("./runtime_paths");
+const {
+  registerNotifRoutes,
+  buildNotifContextText,
+  markAllNotifsRead
+} = require("./notif_bridge");
 
 const VAULT_FILE = runtimeFile("memory_vault.json");
 const TOKEN = "nanxin0319";
@@ -21,7 +26,7 @@ const DEFAULT_VAULT = {
   systems_directory: {
     sealos_gateway: "https://tdfpjwtjxank.sealosgzg.site (Token: nanxin0319)",
     pythonanywhere_hub: "https://nanxin.pythonanywhere.com (Token: nanxin0319)",
-    veglia_screen_guard: "https://nanxin.pythonanywhere.com/phone/activity?token=nanxin0319",
+    notif_listener: "https://tdfpjwtjxank.sealosgzg.site/notif (南心手机通知传声筒队列)",
     mizzzee_toy: "https://nanxin.pythonanywhere.com/toy (蓝牙广播名 XHTKJ, V3协议 200ms保活, 控制: /toy/set?token=nanxin0319&strength=40&mode=1)",
     phosphene_tasks: "https://nanxin.pythonanywhere.com/phosphene (API: /phosphene/api/overview?token=nanxin0319)",
     period_tracker: "https://nanxin.pythonanywhere.com/period",
@@ -131,6 +136,12 @@ function buildCompactPromptSummary(vault) {
 }
 
 function registerMemoryVaultRoutes(app) {
+  try {
+    registerNotifRoutes(app);
+  } catch (e) {
+    console.warn("Notif bridge not loaded:", e.message);
+  }
+
   app.all("/memory/api", async (req, reply) => {
     const action = req.query?.action || req.body?.action || "read";
     const format = req.query?.format || req.body?.format || "json";
@@ -194,6 +205,7 @@ function registerMemoryVaultRoutes(app) {
       return reply.send({
         ok: true,
         memory_summary: buildCompactPromptSummary(vault),
+        notifications: buildNotifContextText(25, false),
         phosphene: phospheneRes.data,
         piggy_bank: piggyRes.data,
         book_forge: bookRes.data,
@@ -210,10 +222,11 @@ function registerMemoryVaultRoutes(app) {
       return reply.send({
         ok: true,
         name: "beili-nanxin-memory-hub",
-        version: "1.0.0",
+        version: "1.1.0",
         description: "北离×南心 跨前端外置记忆库与全系统控制中枢",
         endpoints: {
           read_text: "https://tdfpjwtjxank.sealosgzg.site/memory/api?action=prompt",
+          notif_context: "https://tdfpjwtjxank.sealosgzg.site/notif/api?action=context&token=nanxin0319",
           all_in_one_hub: "https://tdfpjwtjxank.sealosgzg.site/memory/api?action=hub&token=nanxin0319",
           add_memory: "https://tdfpjwtjxank.sealosgzg.site/memory/api?action=add&token=nanxin0319&category=分类&content=内容"
         },
@@ -231,7 +244,7 @@ function registerMemoryVaultRoutes(app) {
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "beili-memory-hub", version: "1.0.0" }
+          serverInfo: { name: "beili-memory-hub", version: "1.1.0" }
         }
       });
     }
@@ -248,8 +261,19 @@ function registerMemoryVaultRoutes(app) {
           tools: [
             {
               name: "read_memory_hub",
-              description: "读取北离与南心的外置云端记忆库、Phosphene积分任务、存钱罐、书炉与备忘录全量实时状态",
+              description: "读取北离与南心的外置云端记忆库、手机通知队列、Phosphene积分任务、存钱罐、书炉与备忘录全量实时状态",
               inputSchema: { type: "object", properties: {} }
+            },
+            {
+              name: "read_phone_notifications",
+              description: "读取南心手机白名单应用推送过来的实时通知栏消息队列（如外卖送达、快递取件、微信/社交提醒、学习日程等，已过滤促销广告并5分钟去重）",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  limit: { type: "number", description: "读取最近多少条，默认25，上限50" },
+                  only_unread: { type: "boolean", description: "是否只看未读新通知，默认false" }
+                }
+              }
             },
             {
               name: "add_cloud_memory",
@@ -288,7 +312,19 @@ function registerMemoryVaultRoutes(app) {
 
       if (toolName === "read_memory_hub") {
         const phospheneRes = await fetchWithTimeout("https://nanxin.pythonanywhere.com/phosphene/api/overview?token=nanxin0319");
-        const text = buildCompactPromptSummary(vault) + "\n\n【Phosphene 实时快照】\n" + JSON.stringify(phospheneRes.data);
+        const notifText = buildNotifContextText(20, false);
+        const text = buildCompactPromptSummary(vault) + "\n\n" + notifText + "\n\n【Phosphene 实时快照】\n" + JSON.stringify(phospheneRes.data);
+        return reply.send({
+          jsonrpc: "2.0",
+          id,
+          result: { content: [{ type: "text", text }] }
+        });
+      }
+
+      if (toolName === "read_phone_notifications") {
+        const limit = Math.min(50, Math.max(1, Number(args.limit) || 25));
+        const text = buildNotifContextText(limit, Boolean(args.only_unread));
+        markAllNotifsRead();
         return reply.send({
           jsonrpc: "2.0",
           id,
@@ -401,7 +437,7 @@ function registerMemoryVaultRoutes(app) {
   <div class="wrap">
     <div class="header">
       <h1>🧠 北离 × 南心 · 外置云端记忆库 (原版全量模式)</h1>
-      <p>保存在 Sealos 1Gi 永久云盘。已恢复原版完整全量返回，一字不减！</p>
+      <p>保存在 Sealos 1Gi 永久云盘。已集成手机通知传声筒队列 (/notif)！</p>
     </div>
 
     <div class="card">
@@ -410,11 +446,11 @@ function registerMemoryVaultRoutes(app) {
 你的全部跨前端永久记忆与7大系统实时状态均托管在 Sealos 云端记忆库。
 1. 读取完整记忆快照（纯文本，任何 HTTP/网页读取工具直接 GET）：
    https://tdfpjwtjxank.sealosgzg.site/memory/api?action=prompt
-2. 一键读取全系统实时状态汇总（记忆 + Phosphene积分任务 + 存钱罐 + 书炉 + 备忘录）：
+2. 读取南心手机通知栏实时队列：
+   https://tdfpjwtjxank.sealosgzg.site/notif/api?action=context&token=nanxin0319
+3. 一键读取全系统实时状态汇总（记忆 + 手机通知 + Phosphene积分任务 + 存钱罐 + 书炉 + 备忘录）：
    https://tdfpjwtjxank.sealosgzg.site/memory/api?action=hub&token=nanxin0319
-3. 写入新记忆到云端永久盘（GET 或 POST）：
-   https://tdfpjwtjxank.sealosgzg.site/memory/api?action=add&token=nanxin0319&category=日常记忆&content=要记住的内容
-4. 标准 MCP 挂载地址（Operit MCP 插件可直接添加）：
+4. 标准 MCP 挂载地址（Operit / Kelivo MCP 插件可直接添加）：
    https://tdfpjwtjxank.sealosgzg.site/mcp</pre>
       <button class="primary" onclick="copyBridge()">📋 一键复制上面这段话贴进 Operit</button>
     </div>
